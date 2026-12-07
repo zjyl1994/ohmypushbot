@@ -10,12 +10,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/zjyl1994/ohmypushbot/internal/limiter"
 	"github.com/zjyl1994/ohmypushbot/internal/store"
 	"github.com/zjyl1994/ohmypushbot/internal/telegram"
-	"github.com/zjyl1994/ohmypushbot/internal/vars"
 )
 
-func PushHandler() gin.HandlerFunc {
+func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken], enqueue func(telegram.SendJob) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		const maxMessageRunes = 3000
 		tokenStr := strings.TrimSpace(c.Param("token"))
@@ -30,23 +30,12 @@ func PushHandler() gin.HandlerFunc {
 			return
 		}
 
-		lim := vars.Limiter
-		if lim == nil {
-			c.String(http.StatusServiceUnavailable, "rate limiter unavailable")
-			return
-		}
-		if !lim.Allow(token) {
+		if !limit.Allow(token) {
 			c.String(http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
 
-		store := vars.Store
-		if store == nil {
-			c.String(http.StatusServiceUnavailable, "store unavailable")
-			return
-		}
-
-		chatID, ok, err := store.ResolveChatID(token)
+		chatID, ok, err := tokens.ResolveChatID(c.Request.Context(), token)
 		if err != nil {
 			c.String(http.StatusBadGateway, "token validation failed")
 			return
@@ -82,19 +71,20 @@ func PushHandler() gin.HandlerFunc {
 		query := c.Request.URL.Query()
 		silent := query.Has("silent")
 		var parseMode models.ParseMode
+		var plainText string
 		if query.Has("mark") {
-			parseMode = models.ParseModeMarkdown
-			text = telegram.SmartConvert(text)
+			formatted := telegram.SmartConvert(text)
+			if strings.TrimSpace(formatted) != "" {
+				plainText = text
+				text = formatted
+				parseMode = models.ParseModeMarkdown
+			}
 		}
 
-		sender := vars.Sender
-		if sender == nil {
-			c.String(http.StatusServiceUnavailable, "sender unavailable")
-			return
-		}
-		if !sender.Enqueue(telegram.SendJob{
+		if !enqueue(telegram.SendJob{
 			ChatID:              chatID,
 			Text:                text,
+			PlainText:           plainText,
 			ParseMode:           parseMode,
 			DisableNotification: silent,
 		}) {

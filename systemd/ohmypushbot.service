@@ -4,11 +4,12 @@ After=network.target
 
 [Service]
 Type=simple
-#User=myuser
-#Group=mygroup
 StateDirectory=ohmypushbot
+StateDirectoryMode=0700
 Environment="WEB_ADDR=127.0.0.1:8000"
-Environment="TELEGRAM_BOT_TOKEN=123456:abcdefghijklmn"
+LoadCredential=telegram-bot-token:/etc/ohmypushbot/telegram-bot-token
+# Environment="PUSH_BASE_URL=https://push.example.com"
+# Environment="WEBHOOK_ENABLED=1"
 ExecStart=/usr/local/bin/ohmypushbot
 Restart=always
 

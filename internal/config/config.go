@@ -1,51 +1,42 @@
 package config
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const (
-	defaultAddr        = "127.0.0.1:8000"
-	defaultWebhookPath = "/webhook"
-)
-
-// Config holds all runtime settings sourced from environment variables.
+// Config holds runtime settings for the HTTP service and Telegram bot.
 type Config struct {
-	Debug          bool
 	Token          string
 	Addr           string
 	BaseURL        string
 	DBPath         string
-	WebhookURL     string
-	WebhookPath    string
-	WebhookSecret  string
 	WebhookEnabled bool
-	StateDir       string
 }
 
-// Load reads configuration from environment variables and applies defaults.
+// Load reads environment settings and the optional systemd bot credential.
 func Load() (Config, error) {
 	token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
-	if token == "" {
-		return Config{}, errors.New("TELEGRAM_BOT_TOKEN is required")
+	if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
+		data, err := os.ReadFile(filepath.Join(dir, "telegram-bot-token"))
+		if err == nil {
+			token = strings.TrimSpace(string(data))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Config{}, fmt.Errorf("read Telegram bot credential: %w", err)
+		}
 	}
-
-	stateDir := os.Getenv("STATE_DIRECTORY")
-
-	if stateDir != "" {
-		stateDir = strings.Split(stateDir, ":")[0]
+	if token == "" {
+		return Config{}, errors.New("TELEGRAM_BOT_TOKEN or telegram-bot-token credential is required")
 	}
 
 	addr := strings.TrimSpace(os.Getenv("WEB_ADDR"))
 	if addr == "" {
-		addr = defaultAddr
+		addr = "127.0.0.1:8000"
 	}
-
 	baseURL := strings.TrimSpace(os.Getenv("PUSH_BASE_URL"))
 	if baseURL == "" {
 		baseURL = addr
@@ -55,38 +46,31 @@ func Load() (Config, error) {
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
+	webhookEnabled := parseEnvBool(os.Getenv("WEBHOOK_ENABLED"))
+	if webhookEnabled {
+		u, err := url.Parse(baseURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return Config{}, errors.New("webhook mode requires an HTTPS PUSH_BASE_URL without credentials, query, or fragment")
+		}
+	}
+
 	dbPath := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
 	if dbPath == "" {
+		stateDir, _, _ := strings.Cut(os.Getenv("STATE_DIRECTORY"), ":")
 		dbPath = filepath.Join(stateDir, "ohmypushbot.db")
 	}
-
-	webhookEnabled := parseEnvBool(os.Getenv("WEBHOOK_ENABLED"))
-	webhookSecret := strings.TrimSpace(os.Getenv("WEBHOOK_SECRET_TOKEN"))
-	if webhookEnabled && webhookSecret == "" {
-		sum := sha256.Sum256([]byte(token))
-		webhookSecret = hex.EncodeToString(sum[:])
-	}
-
-	cfg := Config{
-		Debug:          parseEnvBool(os.Getenv("DEBUG")),
+	return Config{
 		Token:          token,
 		Addr:           addr,
 		BaseURL:        baseURL,
 		DBPath:         dbPath,
-		WebhookURL:     "",
-		WebhookPath:    defaultWebhookPath + "/" + token,
-		WebhookSecret:  webhookSecret,
 		WebhookEnabled: webhookEnabled,
-		StateDir:       stateDir,
-	}
-	if webhookEnabled {
-		cfg.WebhookURL = baseURL
-	}
-	return cfg, nil
+	}, nil
 }
 
 func parseEnvBool(value string) bool {
-	switch strings.TrimSpace(strings.ToLower(value)) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "1", "true", "yes", "y", "on":
 		return true
 	default:

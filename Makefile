@@ -16,3 +16,5 @@ endif
 
 clean:
 	rm -f $(TARGET)
+
+.PHONY: all build compress clean

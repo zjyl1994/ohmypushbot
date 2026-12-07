@@ -1,15 +1,16 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql/driver"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
-	"time"
+	"strings"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -19,43 +20,34 @@ import (
 
 type PushToken [8]byte
 
-const tokenRetryLimit = 10
-
-func (pt PushToken) String() string {
-	return base64.RawURLEncoding.EncodeToString(pt[:])
+func (t PushToken) String() string {
+	return base64.RawURLEncoding.EncodeToString(t[:])
 }
 
-func (pt PushToken) Value() (driver.Value, error) {
-	buf := make([]byte, len(pt))
-	copy(buf, pt[:])
-	return buf, nil
+func (t PushToken) Value() (driver.Value, error) {
+	return t[:], nil
 }
 
-func (pt *PushToken) Scan(value interface{}) error {
-	if value == nil {
-		return nil
-	}
-	switch v := value.(type) {
+func (t *PushToken) Scan(value any) error {
+	var raw []byte
+	switch value := value.(type) {
 	case []byte:
-		if len(v) != len(pt) {
-			return fmt.Errorf("invalid token length: %d", len(v))
-		}
-		copy(pt[:], v)
-		return nil
+		raw = value
 	case string:
-		if len(v) != len(pt) {
-			return fmt.Errorf("invalid token length: %d", len(v))
-		}
-		copy(pt[:], []byte(v))
-		return nil
+		raw = []byte(value)
 	default:
-		return fmt.Errorf("unsupported type: %T", value)
+		return fmt.Errorf("invalid stored token type: %T", value)
 	}
+	if len(raw) != len(t) {
+		return fmt.Errorf("invalid stored token length: %d", len(raw))
+	}
+	copy(t[:], raw)
+	return nil
 }
 
-func ParsePushToken(s string) (PushToken, error) {
+func ParsePushToken(value string) (PushToken, error) {
 	var token PushToken
-	raw, err := base64.RawURLEncoding.DecodeString(s)
+	raw, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
 		return token, err
 	}
@@ -80,121 +72,110 @@ func (pushToken) TableName() string {
 	return "push_tokens"
 }
 
-func Open(path string, log *slog.Logger, debug bool) (*Store, error) {
-	dir := filepath.Dir(path)
-	if dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
+func Open(ctx context.Context, path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
-
-	if log == nil {
-		log = slog.Default()
-	}
-
-	gormLogger := NewGormLogger(log)
-	if debug {
-		gormLogger.LogLevel = logger.Info
-	}
-
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{
-		Logger:         gormLogger,
+	db, err := gorm.Open(sqlite.Open(buildDSN(path)), &gorm.Config{
+		// Query traces can include push credentials and chat IDs.
+		Logger:         logger.Default.LogMode(logger.Silent),
 		TranslateError: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	if err := db.Exec("PRAGMA journal_mode=WAL;").Error; err != nil {
+	pool, err := db.DB()
+	if err != nil {
 		return nil, err
 	}
-	if err := db.Exec("PRAGMA synchronous=NORMAL;").Error; err != nil {
+	pool.SetMaxOpenConns(1)
+	if err := db.WithContext(ctx).AutoMigrate(&pushToken{}); err != nil {
+		_ = pool.Close()
 		return nil, err
 	}
-	if err := db.Exec("PRAGMA busy_timeout=5000;").Error; err != nil {
-		return nil, err
-	}
-
-	if err := db.AutoMigrate(&pushToken{}); err != nil {
-		return nil, err
-	}
-
 	return &Store{db: db}, nil
 }
 
+func buildDSN(path string) string {
+	pragmas := url.Values{"_pragma": {"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"}}
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + pragmas.Encode()
+}
+
 func (s *Store) Close() error {
-	raw, err := s.db.DB()
+	pool, err := s.db.DB()
 	if err != nil {
 		return err
 	}
-	return raw.Close()
+	return pool.Close()
 }
 
-func (s *Store) GetOrCreateToken(chatID int64) (PushToken, error) {
-	token, ok, err := s.getToken(chatID)
-	if err != nil {
-		return PushToken{}, err
+func (s *Store) GetOrCreateToken(ctx context.Context, chatID int64) (PushToken, error) {
+	token, err := s.tokenForChat(ctx, chatID)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return token, err
 	}
-	if ok {
-		return token, nil
+
+	token, err = s.issueToken(ctx, chatID, false)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// A concurrent first use already created the token for this chat.
+		return s.tokenForChat(ctx, chatID)
 	}
-	return s.IssueTokenForce(chatID)
+	return token, err
 }
 
-func (s *Store) IssueTokenForce(chatID int64) (PushToken, error) {
-	now := time.Now().Unix()
-	for i := 0; i < tokenRetryLimit; i++ {
-		var token PushToken
-		if _, err := rand.Read(token[:]); err != nil {
+func (s *Store) tokenForChat(ctx context.Context, chatID int64) (PushToken, error) {
+	var record pushToken
+	err := s.db.WithContext(ctx).Take(&record, "chat_id = ?", chatID).Error
+	return record.Token, err
+}
+
+func (s *Store) RotateToken(ctx context.Context, chatID int64) (PushToken, error) {
+	return s.issueToken(ctx, chatID, true)
+}
+
+func (s *Store) issueToken(ctx context.Context, chatID int64, rotate bool) (PushToken, error) {
+	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "chat_id"}}, DoNothing: !rotate}
+	if rotate {
+		conflict.DoUpdates = clause.AssignmentColumns([]string{"token", "created_at"})
+		conflict.Where = clause.Where{Exprs: []clause.Expression{
+			clause.Neq{
+				Column: clause.Column{Table: clause.CurrentTable, Name: "token"},
+				Value:  clause.Column{Table: "excluded", Name: "token"},
+			},
+		}}
+	}
+	for range 10 {
+		record := pushToken{ChatID: chatID}
+		if _, err := rand.Read(record.Token[:]); err != nil {
 			return PushToken{}, err
 		}
-		err := s.upsertToken(chatID, token, now)
-		if err == nil {
-			return token, nil
-		}
-		if errors.Is(err, gorm.ErrDuplicatedKey) {
+
+		result := s.db.WithContext(ctx).Clauses(conflict).Create(&record)
+		if errors.Is(result.Error, gorm.ErrDuplicatedKey) {
 			continue
 		}
-		return PushToken{}, err
+		if result.Error != nil {
+			return PushToken{}, result.Error
+		}
+		if result.RowsAffected != 0 {
+			return record.Token, nil
+		}
+		if !rotate {
+			return PushToken{}, gorm.ErrRecordNotFound
+		}
 	}
 	return PushToken{}, errors.New("token collision")
 }
 
-func (s *Store) getToken(chatID int64) (PushToken, bool, error) {
+func (s *Store) ResolveChatID(ctx context.Context, token PushToken) (int64, bool, error) {
 	var record pushToken
-	err := s.db.First(&record, "chat_id = ?", chatID).Error
+	err := s.db.WithContext(ctx).Select("chat_id").Take(&record, "token = ?", token).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return PushToken{}, false, nil
+		return 0, false, nil
 	}
-	if err != nil {
-		return PushToken{}, false, err
-	}
-	return record.Token, true, nil
-}
-
-func (s *Store) upsertToken(chatID int64, token PushToken, now int64) error {
-	record := pushToken{
-		ChatID:    chatID,
-		Token:     token,
-		CreatedAt: now,
-	}
-	return s.db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "chat_id"}},
-		DoUpdates: clause.Assignments(map[string]any{
-			"token":      token,
-			"created_at": now,
-		}),
-	}).Create(&record).Error
-}
-
-func (s *Store) ResolveChatID(token PushToken) (int64, bool, error) {
-	var record pushToken
-	err := s.db.First(&record, "token = ?", token).Error
-	if err == nil {
-		return record.ChatID, true, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, false, err
-	}
-	return 0, false, nil
+	return record.ChatID, err == nil, err
 }

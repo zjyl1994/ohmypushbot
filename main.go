@@ -14,7 +14,6 @@ import (
 
 	"github.com/zjyl1994/ohmypushbot/internal/app"
 	"github.com/zjyl1994/ohmypushbot/internal/config"
-	"github.com/zjyl1994/ohmypushbot/internal/vars"
 )
 
 func main() {
@@ -23,19 +22,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
-	vars.Config = cfg
-
-	if !cfg.Debug {
-		gin.SetMode(gin.ReleaseMode)
-	}
-
-	logLevel := slog.LevelInfo
-	if cfg.Debug {
-		logLevel = slog.LevelDebug
-	}
+	gin.SetMode(gin.ReleaseMode)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		Level: logLevel,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {
 				a.Value = slog.StringValue(a.Value.Time().Format(time.RFC3339))
@@ -43,13 +32,12 @@ func main() {
 			return a
 		},
 	}))
-	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := app.Run(ctx, cfg, logger); err != nil {
-		slog.Error("application error", "error", err)
+		logger.Error("application error", "error", err)
 		os.Exit(1)
 	}
 }

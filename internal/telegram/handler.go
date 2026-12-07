@@ -9,88 +9,82 @@ import (
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
-	"github.com/zjyl1994/ohmypushbot/internal/config"
 	"github.com/zjyl1994/ohmypushbot/internal/store"
 )
 
-func CommandHandler(cfg config.Config, s *store.Store) bot.HandlerFunc {
+func CommandHandler(baseURL, username string, s *store.Store, delivery *Delivery, log *slog.Logger) bot.HandlerFunc {
 	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
 		if update == nil || update.Message == nil {
 			return
 		}
 
 		msg := update.Message
-		cmd := parseCommand(msg.Text)
+		cmd := parseCommand(msg.Text, username)
 		if cmd == "" {
 			return
 		}
 
 		switch cmd {
 		case "/start":
-			handleStart(ctx, b, msg, cfg, s)
+			handleStart(ctx, b, msg, baseURL, s, delivery, log)
 		case "/revoke":
-			handleRevoke(ctx, b, msg, cfg, s)
+			handleRevoke(ctx, b, msg, baseURL, s, delivery, log)
 		case "/ping":
-			handlePing(ctx, b, msg)
+			handlePing(ctx, b, msg, delivery, log)
 		}
 	}
 }
 
-func parseCommand(text string) string {
-	fields := strings.Fields(strings.TrimSpace(text))
+func parseCommand(text, username string) string {
+	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return ""
 	}
-	cmd := fields[0]
-	if strings.HasPrefix(cmd, "/") {
-		if at := strings.Index(cmd, "@"); at != -1 {
-			cmd = cmd[:at]
-		}
+	cmd, target, addressed := strings.Cut(fields[0], "@")
+	if addressed && !strings.EqualFold(target, username) {
+		return ""
 	}
 	return cmd
 }
 
-func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, cfg config.Config, s *store.Store) {
-	token, err := s.GetOrCreateToken(msg.Chat.ID)
+func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) {
+	token, err := s.GetOrCreateToken(ctx, msg.Chat.ID)
 	if err != nil {
-		slog.Error("issue token failed", "error", err)
+		log.Error("issue token failed", "error_type", fmt.Sprintf("%T", err))
 		return
 	}
-	link := fmt.Sprintf("%s/push/%s", cfg.BaseURL, token)
+	link := fmt.Sprintf("%s/push/%s", baseURL, token)
 	reply := "Push URL:\n" + link + "\n\nQuery params:\n- silent: send silently\n- mark: Markdown message\n\nUse /revoke to disable this link."
-	if _, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: msg.Chat.ID,
-		Text:   reply,
+	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+		Text: reply,
 	}); err != nil {
-		slog.Warn("send start reply failed", "error", err)
+		log.Warn("send start reply failed", "reason", SendErrorReason(err))
 	}
 }
 
-func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, cfg config.Config, s *store.Store) {
-	token, err := s.IssueTokenForce(msg.Chat.ID)
+func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) {
+	token, err := s.RotateToken(ctx, msg.Chat.ID)
 	if err != nil {
-		slog.Error("issue token failed", "error", err)
+		log.Error("issue token failed", "error_type", fmt.Sprintf("%T", err))
 		return
 	}
-	link := fmt.Sprintf("%s/push/%s", cfg.BaseURL, token)
+	link := fmt.Sprintf("%s/push/%s", baseURL, token)
 	reply := "Old link revoked. New URL:\n" + link + "\n\nQuery params:\n- silent: send silently\n- mark: Markdown message"
-	if _, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: msg.Chat.ID,
-		Text:   reply,
+	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+		Text: reply,
 	}); err != nil {
-		slog.Warn("send revoke reply failed", "error", err)
+		log.Warn("send revoke reply failed", "reason", SendErrorReason(err))
 	}
 }
 
-func handlePing(ctx context.Context, b *bot.Bot, msg *models.Message) {
-	if _, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: msg.Chat.ID,
-		Text:   "Pong!",
+func handlePing(ctx context.Context, b *bot.Bot, msg *models.Message, delivery *Delivery, log *slog.Logger) {
+	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+		Text: "Pong!",
 		ReplyParameters: &models.ReplyParameters{
 			MessageID: msg.ID,
 			ChatID:    msg.Chat.ID,
 		},
 	}); err != nil {
-		slog.Warn("send ping reply failed", "error", err)
+		log.Warn("send ping reply failed", "reason", SendErrorReason(err))
 	}
 }

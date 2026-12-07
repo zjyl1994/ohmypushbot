@@ -2,63 +2,69 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
-	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+)
+
+const (
+	sendWorkers   = 2
+	sendQueueSize = 1024
 )
 
 type SendJob struct {
 	ChatID              int64
 	Text                string
+	PlainText           string
 	ParseMode           models.ParseMode
 	DisableNotification bool
 }
 
 type Sender struct {
-	bot     *bot.Bot
-	log     *slog.Logger
-	ctx     context.Context
-	timeout time.Duration
-	jobs    chan SendJob
-	wg      sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+	jobs   chan SendJob
+	done   chan struct{}
+	cancel context.CancelFunc
 }
 
-func NewSender(ctx context.Context, botClient *bot.Bot, log *slog.Logger, workers int, queueSize int, timeout time.Duration) *Sender {
-	if log == nil {
-		log = slog.Default()
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if workers <= 0 {
-		workers = 1
-	}
-	if queueSize <= 0 {
-		queueSize = 1
-	}
-
+func NewSender(send func(context.Context, SendJob) error, log *slog.Logger) *Sender {
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Sender{
-		bot:     botClient,
-		log:     log,
-		ctx:     ctx,
-		timeout: timeout,
-		jobs:    make(chan SendJob, queueSize),
+		jobs:   make(chan SendJob, sendQueueSize),
+		done:   make(chan struct{}),
+		cancel: cancel,
 	}
-	for i := 0; i < workers; i++ {
-		s.wg.Add(1)
-		go s.worker()
+	var workers sync.WaitGroup
+	for range sendWorkers {
+		workers.Go(func() {
+			for job := range s.jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				sendCtx, stop := context.WithTimeout(ctx, deliveryTimeout)
+				err := send(sendCtx, job)
+				stop()
+				if err != nil {
+					log.Warn("send push message failed", "reason", SendErrorReason(err))
+				}
+			}
+		})
 	}
+	go func() {
+		workers.Wait()
+		close(s.done)
+	}()
 	return s
 }
 
 func (s *Sender) Enqueue(job SendJob) bool {
-	select {
-	case <-s.ctx.Done():
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return false
-	default:
 	}
 	select {
 	case s.jobs <- job:
@@ -68,38 +74,19 @@ func (s *Sender) Enqueue(job SendJob) bool {
 	}
 }
 
-func (s *Sender) worker() {
-	defer s.wg.Done()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case job := <-s.jobs:
-			s.send(job)
-		}
+func (s *Sender) Close(ctx context.Context) error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.jobs)
 	}
-}
+	s.mu.Unlock()
 
-func (s *Sender) send(job SendJob) {
-	if s.bot == nil {
-		s.log.Warn("send skipped: bot unavailable")
-		return
-	}
-
-	sendCtx := s.ctx
-	var cancel context.CancelFunc
-	if s.timeout > 0 {
-		sendCtx, cancel = context.WithTimeout(s.ctx, s.timeout)
-		defer cancel()
-	}
-
-	_, err := s.bot.SendMessage(sendCtx, &bot.SendMessageParams{
-		ChatID:              job.ChatID,
-		Text:                job.Text,
-		ParseMode:           job.ParseMode,
-		DisableNotification: job.DisableNotification,
-	})
-	if err != nil {
-		s.log.Warn("send message failed", "error", err, "chat_id", job.ChatID)
+	defer s.cancel()
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%d pushes still queued: %w", len(s.jobs), ctx.Err())
 	}
 }
