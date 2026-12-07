@@ -53,13 +53,22 @@ func TestLoadSystemdWebhook(t *testing.T) {
 	}
 }
 
-func TestLoadWebhookRequiresHTTPS(t *testing.T) {
-	clearEnv(t)
-	t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
-	t.Setenv("WEBHOOK_ENABLED", "1")
-	t.Setenv("PUSH_BASE_URL", "http://push.example.com")
-
-	if _, err := Load(); err == nil {
-		t.Fatal("expected an HTTPS URL validation error")
+func TestLoadRejectsInvalidWebhookURLs(t *testing.T) {
+	for _, tt := range []struct{ name, url string }{
+		{"plain HTTP", "http://push.example.com"},
+		{"missing host", "https:///webhook"},
+		{"userinfo", "https://name:secret@push.example.com"},
+		{"query", "https://push.example.com?token=secret"},
+		{"fragment", "https://push.example.com#fragment"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+			t.Setenv("WEBHOOK_ENABLED", "1")
+			t.Setenv("PUSH_BASE_URL", tt.url)
+			if _, err := Load(); err == nil {
+				t.Fatal("expected webhook URL validation error")
+			}
+		})
 	}
 }

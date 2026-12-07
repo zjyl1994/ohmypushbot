@@ -11,8 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/glebarez/sqlite"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -58,14 +62,38 @@ func ParsePushToken(value string) (PushToken, error) {
 	return token, nil
 }
 
+const (
+	tokenCacheTTL  = 5 * time.Second
+	tokenCacheSize = 4096
+	// Keep receipts beyond Telegram's 24-hour update retention window.
+	rotationReceiptTTL = 48 * time.Hour
+)
+
+type tokenCacheEntry struct {
+	chatID    int64
+	expiresAt time.Time
+}
+
 type Store struct {
 	db *gorm.DB
+
+	// Prevent a lookup from caching a token after it has been revoked.
+	tokenMu       sync.RWMutex
+	tokenCache    *lru.Cache[PushToken, tokenCacheEntry]
+	cacheHits     atomic.Uint64
+	lookupReads   atomic.Uint64
+	unknownTokens atomic.Uint64
 }
 
 type pushToken struct {
 	ChatID    int64     `gorm:"column:chat_id;primaryKey"`
 	Token     PushToken `gorm:"column:token;type:blob;size:8;uniqueIndex:idx_push_tokens_token"`
 	CreatedAt int64     `gorm:"column:created_at"`
+}
+
+type rotationReceipt struct {
+	UpdateID  int64 `gorm:"primaryKey;autoIncrement:false"`
+	CreatedAt int64 `gorm:"index"`
 }
 
 func (pushToken) TableName() string {
@@ -89,11 +117,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	pool.SetMaxOpenConns(1)
-	if err := db.WithContext(ctx).AutoMigrate(&pushToken{}); err != nil {
+	if err := db.WithContext(ctx).AutoMigrate(&pushToken{}, &rotationReceipt{}, &chatMigration{}); err != nil {
 		_ = pool.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	cache, _ := lru.New[PushToken, tokenCacheEntry](tokenCacheSize)
+	return &Store{db: db, tokenCache: cache}, nil
 }
 
 func buildDSN(path string) string {
@@ -106,6 +135,12 @@ func buildDSN(path string) string {
 }
 
 func (s *Store) Close() error {
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	if s.tokenCache != nil {
+		s.tokenCache.Purge()
+	}
+
 	pool, err := s.db.DB()
 	if err != nil {
 		return err
@@ -114,30 +149,78 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) GetOrCreateToken(ctx context.Context, chatID int64) (PushToken, error) {
-	token, err := s.tokenForChat(ctx, chatID)
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	db := s.db.WithContext(ctx)
+	chatID, err := canonicalChatID(db, chatID)
+	if err != nil {
+		return PushToken{}, err
+	}
+	token, err := tokenForChat(db, chatID)
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return token, err
 	}
 
-	token, err = s.issueToken(ctx, chatID, false)
+	token, err = issueToken(db, chatID, false)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		// A concurrent first use already created the token for this chat.
-		return s.tokenForChat(ctx, chatID)
+		return tokenForChat(db, chatID)
 	}
 	return token, err
 }
 
-func (s *Store) tokenForChat(ctx context.Context, chatID int64) (PushToken, error) {
+func tokenForChat(db *gorm.DB, chatID int64) (PushToken, error) {
 	var record pushToken
-	err := s.db.WithContext(ctx).Take(&record, "chat_id = ?", chatID).Error
+	err := db.Take(&record, "chat_id = ?", chatID).Error
+	if chatID < 0 && errors.Is(err, gorm.ErrRecordNotFound) {
+		err = db.Where("chat_id IN (?)", migratedChatIDs(db, chatID)).Order("chat_id").Take(&record).Error
+	}
 	return record.Token, err
 }
 
-func (s *Store) RotateToken(ctx context.Context, chatID int64) (PushToken, error) {
-	return s.issueToken(ctx, chatID, true)
+// RotateToken processes a Telegram update once, even if it is delivered again.
+func (s *Store) RotateToken(ctx context.Context, chatID int64, updateID int64) (PushToken, bool, error) {
+	if updateID <= 0 {
+		return PushToken{}, false, errors.New("invalid rotation update ID")
+	}
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+
+	var token PushToken
+	changed := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		if err := tx.Where("created_at < ?", now.Add(-rotationReceiptTTL).Unix()).Delete(&rotationReceipt{}).Error; err != nil {
+			return err
+		}
+		receipt := rotationReceipt{UpdateID: updateID, CreatedAt: now.Unix()}
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		target, err := canonicalChatID(tx, chatID)
+		if err != nil {
+			return err
+		}
+		if target < 0 {
+			if err := tx.Where("chat_id IN (?)", migratedChatIDs(tx, target)).Delete(&pushToken{}).Error; err != nil {
+				return err
+			}
+		}
+		token, err = issueToken(tx, target, true)
+		changed = err == nil
+		return err
+	})
+	if err != nil {
+		return PushToken{}, false, err
+	}
+	if changed {
+		s.tokenCache.Purge()
+	}
+	return token, changed, nil
 }
 
-func (s *Store) issueToken(ctx context.Context, chatID int64, rotate bool) (PushToken, error) {
+func issueToken(db *gorm.DB, chatID int64, rotate bool) (PushToken, error) {
 	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "chat_id"}}, DoNothing: !rotate}
 	if rotate {
 		conflict.DoUpdates = clause.AssignmentColumns([]string{"token", "created_at"})
@@ -154,7 +237,7 @@ func (s *Store) issueToken(ctx context.Context, chatID int64, rotate bool) (Push
 			return PushToken{}, err
 		}
 
-		result := s.db.WithContext(ctx).Clauses(conflict).Create(&record)
+		result := db.Clauses(conflict).Create(&record)
 		if errors.Is(result.Error, gorm.ErrDuplicatedKey) {
 			continue
 		}
@@ -172,10 +255,43 @@ func (s *Store) issueToken(ctx context.Context, chatID int64, rotate bool) (Push
 }
 
 func (s *Store) ResolveChatID(ctx context.Context, token PushToken) (int64, bool, error) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+
+	now := time.Now()
+	if entry, ok := s.tokenCache.Get(token); ok && now.Before(entry.expiresAt) {
+		s.cacheHits.Add(1)
+		return entry.chatID, true, nil
+	}
+
+	s.lookupReads.Add(1)
 	var record pushToken
-	err := s.db.WithContext(ctx).Select("chat_id").Take(&record, "token = ?", token).Error
+	err := s.db.WithContext(ctx).
+		Select("COALESCE(chat_migrations.new_chat_id, push_tokens.chat_id) AS chat_id").
+		Joins("LEFT JOIN chat_migrations ON chat_migrations.old_chat_id = push_tokens.chat_id").
+		Take(&record, "push_tokens.token = ?", token).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		s.unknownTokens.Add(1)
 		return 0, false, nil
 	}
-	return record.ChatID, err == nil, err
+	if err != nil {
+		return 0, false, err
+	}
+	s.tokenCache.Add(token, tokenCacheEntry{chatID: record.ChatID, expiresAt: now.Add(tokenCacheTTL)})
+	return record.ChatID, true, nil
+}
+
+type TokenLookupStats struct {
+	CacheHits     uint64
+	SQLiteReads   uint64
+	UnknownTokens uint64
+}
+
+func (s *Store) TokenLookupStats() TokenLookupStats {
+	return TokenLookupStats{
+		CacheHits: s.cacheHits.Load(), SQLiteReads: s.lookupReads.Load(), UnknownTokens: s.unknownTokens.Load(),
+	}
 }

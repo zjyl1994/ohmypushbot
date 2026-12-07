@@ -258,3 +258,60 @@ func TestDeliveryPreservesSourceAfterBothMarkdownAttemptsFail(t *testing.T) {
 		}
 	})
 }
+
+func TestDeliveryStopsRetryingAfterSecondRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		send := func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+			attempts++
+			return nil, &bot.TooManyRequestsError{RetryAfter: 2}
+		}
+		err := NewDelivery().Send(t.Context(), send, 1, bot.SendMessageParams{Text: "notification"})
+		if attempts != 2 || SendErrorReason(err) != "rate_limited" {
+			t.Fatalf("expected two attempts and a classified rate limit, got %d attempts and %v", attempts, err)
+		}
+	})
+}
+
+func TestDeliveryDoesNotDowngradeUnrelatedBadRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		send := func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+			attempts++
+			return nil, fmt.Errorf("%w: chat not found", bot.ErrorBadRequest)
+		}
+		job := SendJob{ChatID: 1, Text: "*title*", PlainText: "**title**", ParseMode: models.ParseModeMarkdown}
+		err := NewDelivery().SendPush(t.Context(), send, job)
+		if attempts != 1 || SendErrorReason(err) != "bad_request" {
+			t.Fatalf("expected one attempt and a classified bad request, got %d attempts and %v", attempts, err)
+		}
+	})
+}
+
+func TestDeliveryRetriesOnceForExplicitChatMigration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const oldChat, newChat int64 = -42, -1000000042
+		var destinations []int64
+		send := func(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
+			if params.Text != "*hello*" || params.ParseMode != models.ParseModeMarkdown || !params.DisableNotification {
+				t.Fatalf("migration altered the message: %+v", params)
+			}
+			destinations = append(destinations, params.ChatID.(int64))
+			return nil, &bot.MigrateError{MigrateToChatID: int(newChat)}
+		}
+		migrations := 0
+		migrate := func(_ context.Context, from, to int64) (int64, error) {
+			migrations++
+			if from != oldChat || to != newChat {
+				t.Fatalf("unexpected migration %d -> %d", from, to)
+			}
+			return to, nil
+		}
+		job := SendJob{ChatID: oldChat, Text: "*hello*", ParseMode: models.ParseModeMarkdown, DisableNotification: true}
+		err := NewDelivery().SendMigratingPush(t.Context(), send, job, migrate)
+		if migrations != 1 || len(destinations) != 2 || destinations[0] != oldChat || destinations[1] != newChat ||
+			SendErrorReason(err) != "chat_migrated" {
+			t.Fatalf("migration was not bounded: attempts=%v migrations=%d err=%v", destinations, migrations, err)
+		}
+	})
+}

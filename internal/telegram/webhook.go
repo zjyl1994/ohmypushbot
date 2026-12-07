@@ -80,7 +80,7 @@ func readWebhookSecret(path string) (string, error) {
 	return string(value), nil
 }
 
-func WebhookHandler(secret string, process func(context.Context, *models.Update)) http.HandlerFunc {
+func WebhookHandler(secret string, process func(context.Context, *models.Update) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Values(webhookSecretHeader)
 		if secret == "" || len(header) != 1 || subtle.ConstantTimeCompare([]byte(header[0]), []byte(secret)) != 1 {
@@ -105,7 +105,10 @@ func WebhookHandler(secret string, process func(context.Context, *models.Update)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), webhookCommandTimeout)
 		defer cancel()
-		process(ctx, update)
+		if err := process(ctx, update); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 }

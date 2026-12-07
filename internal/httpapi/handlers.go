@@ -3,6 +3,7 @@ package httpapi
 import (
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -16,8 +17,8 @@ import (
 )
 
 func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken], enqueue func(telegram.SendJob) bool) gin.HandlerFunc {
+	invalidLimit := limiter.NewLRULimiter[store.PushToken](10000)
 	return func(c *gin.Context) {
-		const maxMessageRunes = 3000
 		tokenStr := strings.TrimSpace(c.Param("token"))
 		if tokenStr == "" {
 			c.String(http.StatusBadRequest, "invalid push path")
@@ -30,25 +31,39 @@ func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken]
 			return
 		}
 
-		if !limit.Allow(token) {
-			c.String(http.StatusTooManyRequests, "rate limit exceeded")
-			return
-		}
-
 		chatID, ok, err := tokens.ResolveChatID(c.Request.Context(), token)
 		if err != nil {
 			c.String(http.StatusBadGateway, "token validation failed")
 			return
 		}
 		if !ok {
+			if !invalidLimit.Allow(token) {
+				c.String(http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
 			c.String(http.StatusUnauthorized, "invalid token")
 			return
 		}
 
-		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+		if !limit.Allow(token) {
+			c.String(http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+
+		const maxBodyBytes = 64 * 1024
+		jsonRequest := isJSONContentType(c.GetHeader("Content-Type"))
+		readLimit := int64(maxBodyBytes)
+		if jsonRequest {
+			readLimit++
+		}
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, readLimit))
 		if err != nil {
 			c.String(http.StatusBadRequest, "read body failed")
 			return
+		}
+		if len(body) > maxBodyBytes {
+			body = body[:maxBodyBytes]
+			jsonRequest = false
 		}
 
 		text := strings.TrimSpace(string(body))
@@ -57,43 +72,51 @@ func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken]
 			return
 		}
 
-		runes := []rune(text)
-		if len(runes) > maxMessageRunes {
-			remaining := len(runes) - maxMessageRunes
-			suffix := fmt.Sprintf("... (%d characters remaining)", remaining)
-			if len(suffix) >= maxMessageRunes {
-				text = string(runes[:maxMessageRunes])
-			} else {
-				text = string(runes[:maxMessageRunes-len(suffix)]) + suffix
-			}
-		}
-
 		query := c.Request.URL.Query()
-		silent := query.Has("silent")
-		var parseMode models.ParseMode
-		var plainText string
-		if query.Has("mark") {
-			formatted := telegram.SmartConvert(text)
-			if strings.TrimSpace(formatted) != "" {
-				plainText = text
-				text = formatted
-				parseMode = models.ParseModeMarkdown
+		job := telegram.SendJob{ChatID: chatID, DisableNotification: query.Has("silent")}
+		if jsonRequest {
+			if plain, formatted, ok := telegram.FormatJSON(body); ok {
+				job.Text = formatted
+				job.PlainText = plain
+				job.ParseMode = models.ParseModeMarkdown
+			}
+		}
+		if job.Text == "" {
+			job.Text = truncatePushText(text)
+			if query.Has("mark") {
+				formatted := telegram.SmartConvert(job.Text)
+				if strings.TrimSpace(formatted) != "" {
+					job.PlainText = job.Text
+					job.Text = formatted
+					job.ParseMode = models.ParseModeMarkdown
+				}
 			}
 		}
 
-		if !enqueue(telegram.SendJob{
-			ChatID:              chatID,
-			Text:                text,
-			PlainText:           plainText,
-			ParseMode:           parseMode,
-			DisableNotification: silent,
-		}) {
+		if !enqueue(job) {
 			c.String(http.StatusServiceUnavailable, "message queue full")
 			return
 		}
 
 		c.Status(http.StatusAccepted)
 	}
+}
+
+func isJSONContentType(header string) bool {
+	mediaType, _, err := mime.ParseMediaType(header)
+	return err == nil && (mediaType == "application/json" ||
+		strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
+}
+
+func truncatePushText(text string) string {
+	const maxMessageRunes = 3000
+	runes := []rune(text)
+	if len(runes) <= maxMessageRunes {
+		return text
+	}
+	remaining := len(runes) - maxMessageRunes
+	suffix := fmt.Sprintf("... (%d characters remaining)", remaining)
+	return string(runes[:maxMessageRunes-len(suffix)]) + suffix
 }
 
 func RootRedirectHandler(botUsername string) gin.HandlerFunc {

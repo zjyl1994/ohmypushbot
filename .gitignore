@@ -39,3 +39,7 @@ ohmypushbot.db-shm
 # Generated Telegram webhook credentials
 *.webhook-secret
 .webhook-secret-*
+
+# Local release metadata
+ohmypushbot.buildinfo
+ohmypushbot.sha256

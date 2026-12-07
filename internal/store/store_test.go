@@ -3,7 +3,10 @@ package store
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -47,8 +50,8 @@ func TestStoreProductionTokenLifecycle(t *testing.T) {
 	if err != nil || same.String() != original {
 		t.Fatalf("start changed existing token: %v", err)
 	}
-	fresh, err := s.RotateToken(ctx, chatID)
-	if err != nil || fresh == token {
+	fresh, applied, err := s.RotateToken(ctx, chatID, 100)
+	if err != nil || !applied || fresh == token {
 		t.Fatalf("rotate: %v", err)
 	}
 	if _, ok, err := s.ResolveChatID(ctx, token); err != nil || ok {
@@ -128,5 +131,156 @@ func TestStoreAutoMigratesExistingTable(t *testing.T) {
 	token, err := s.GetOrCreateToken(t.Context(), 42)
 	if err != nil || token.String() != "AAECAwQFBgc" {
 		t.Fatalf("startup migration changed an existing token: %v", err)
+	}
+}
+
+func TestStoreTokenCacheExpiresWithoutExtendingOnHit(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "cached.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const chatID = 42
+	token, err := s.GetOrCreateToken(t.Context(), chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reads int
+	if err := s.db.Callback().Query().After("gorm:query").Register("test:count_token_reads", func(*gorm.DB) {
+		reads++
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		resolve := func(wantReads int) {
+			t.Helper()
+			got, ok, err := s.ResolveChatID(t.Context(), token)
+			if err != nil || !ok || got != chatID || reads != wantReads {
+				t.Fatalf("resolve: chatID=%d ok=%t err=%v reads=%d, want %d reads", got, ok, err, reads, wantReads)
+			}
+		}
+		resolve(1)
+		time.Sleep(tokenCacheTTL - time.Nanosecond)
+		resolve(1)
+		time.Sleep(time.Nanosecond)
+		resolve(2)
+		resolve(2)
+
+		unknown := token
+		unknown[0] ^= 1
+		for wantReads := 3; wantReads <= 4; wantReads++ {
+			if _, ok, err := s.ResolveChatID(t.Context(), unknown); err != nil || ok || reads != wantReads {
+				t.Fatalf("invalid token: ok=%t err=%v reads=%d, want %d reads", ok, err, reads, wantReads)
+			}
+		}
+	})
+}
+
+func TestStoreTokenCacheInvalidatesAcrossConcurrentLookupAndRotation(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "rotation.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const chatID = 42
+	old, err := s.GetOrCreateToken(t.Context(), chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	queryRead := make(chan struct{})
+	resumeQuery := make(chan struct{})
+	var queries atomic.Int32
+	if err := s.db.Callback().Query().After("gorm:query").Register("test:pause_first_token_read", func(*gorm.DB) {
+		if queries.Add(1) == 1 {
+			close(queryRead)
+			<-resumeQuery
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type lookupResult struct {
+		chatID int64
+		ok     bool
+		err    error
+	}
+	lookup := make(chan lookupResult, 1)
+	go func() {
+		got, ok, err := s.ResolveChatID(t.Context(), old)
+		lookup <- lookupResult{got, ok, err}
+	}()
+	<-queryRead
+
+	type rotationResult struct {
+		token PushToken
+		err   error
+	}
+	rotating := make(chan struct{})
+	rotation := make(chan rotationResult, 1)
+	go func() {
+		close(rotating)
+		token, _, err := s.RotateToken(t.Context(), chatID, 100)
+		rotation <- rotationResult{token, err}
+	}()
+	<-rotating
+	close(resumeQuery)
+
+	first, changed := <-lookup, <-rotation
+	if first.err != nil || !first.ok || first.chatID != chatID || changed.err != nil {
+		t.Fatalf("lookup=%+v rotate error=%v", first, changed.err)
+	}
+	if _, ok, err := s.ResolveChatID(t.Context(), old); err != nil || ok {
+		t.Fatalf("old token cached after rotation: ok=%t err=%v", ok, err)
+	}
+	if got, ok, err := s.ResolveChatID(t.Context(), changed.token); err != nil || !ok || got != chatID {
+		t.Fatalf("new token invalid: chatID=%d ok=%t err=%v", got, ok, err)
+	}
+}
+
+func TestRotateTokenRollsBackReceiptOnWriteFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "receipt.db")
+	ctx := t.Context()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old, err := s.GetOrCreateToken(ctx, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.db.Exec(`CREATE TRIGGER fail_rotate BEFORE UPDATE ON push_tokens
+		BEGIN SELECT RAISE(ABORT, 'test write failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := s.RotateToken(ctx, 42, 7); err == nil || changed {
+		t.Fatalf("expected rollback, got changed=%t err=%v", changed, err)
+	}
+	if err := s.db.Exec("DROP TRIGGER fail_rotate").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.ResolveChatID(ctx, old); err != nil || !ok {
+		t.Fatalf("failed rotation invalidated the old link: ok=%t err=%v", ok, err)
+	}
+	fresh, changed, err := s.RotateToken(ctx, 42, 7)
+	if err != nil || !changed || fresh == old {
+		t.Fatalf("retry should commit after rollback: changed=%t err=%v", changed, err)
+	}
+
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, changed, err := reopened.RotateToken(ctx, 42, 7); err != nil || changed {
+		t.Fatalf("replayed update changed the token after reopen: changed=%t err=%v", changed, err)
+	}
+	if current, err := reopened.GetOrCreateToken(ctx, 42); err != nil || current != fresh {
+		t.Fatalf("replayed update lost the committed token: %v", err)
 	}
 }

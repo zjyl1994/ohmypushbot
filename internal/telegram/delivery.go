@@ -37,12 +37,16 @@ func NewDelivery() *Delivery {
 	return &Delivery{chats: chats}
 }
 
-func (d *Delivery) reserve(chatID int64) time.Duration {
+// ReadyAt estimates the next send slot without reserving it.
+func (d *Delivery) ReadyAt(chatID int64) time.Time {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.readyAt(chatID)
+}
 
-	now := time.Now()
-	chatNext, _ := d.chats.Get(chatID)
+// readyAt requires d.mu.
+func (d *Delivery) readyAt(chatID int64) time.Time {
+	chatNext, _ := d.chats.Peek(chatID)
 	ready := d.nextSend
 	if d.cooldown.After(ready) {
 		ready = d.cooldown
@@ -50,6 +54,15 @@ func (d *Delivery) reserve(chatID int64) time.Duration {
 	if chatNext.After(ready) {
 		ready = chatNext
 	}
+	return ready
+}
+
+func (d *Delivery) reserve(chatID int64) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now()
+	ready := d.readyAt(chatID)
 	if now.Before(ready) {
 		return ready.Sub(now)
 	}
@@ -151,6 +164,21 @@ func (d *Delivery) SendPush(ctx context.Context, send sendMessage, job SendJob) 
 	return d.Send(ctx, send, job.ChatID, params)
 }
 
+// SendMigratingPush retries once on a definitive Telegram group migration.
+func (d *Delivery) SendMigratingPush(ctx context.Context, send sendMessage, job SendJob, migrate func(context.Context, int64, int64) (int64, error)) error {
+	err := d.SendPush(ctx, send, job)
+	migration, ok := errors.AsType[*bot.MigrateError](err)
+	if !ok {
+		return err
+	}
+	target, err := migrate(ctx, job.ChatID, int64(migration.MigrateToChatID))
+	if err != nil {
+		return errors.Join(migration, err)
+	}
+	job.ChatID = target
+	return d.SendPush(ctx, send, job)
+}
+
 func formattingRejected(err error) bool {
 	if !errors.Is(err, bot.ErrorBadRequest) {
 		return false
@@ -167,15 +195,19 @@ func limitPlainText(text string) string {
 		if units < maxPlainTextUnits {
 			last = i
 		}
-		units++
-		if char > 0xffff {
-			units++
-		}
+		units += utf16Units(char)
 		if units > maxPlainTextUnits {
 			return text[:last] + "…"
 		}
 	}
 	return text
+}
+
+func utf16Units(ch rune) int {
+	if ch > 0xffff {
+		return 2
+	}
+	return 1
 }
 
 // SendErrorReason classifies errors without logging message content or API URLs.
