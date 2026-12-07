@@ -1,0 +1,16 @@
+# Example Caddy site block for ohmypushbot.
+#
+# The push URL contains a long-lived bearer credential (/push/<token>), so it
+# must not be written to access logs. log_skip requires Caddy >= 2.8.
+push.example.com {
+	log {
+		output file /var/log/caddy/ohmypushbot-access.log {
+			mode 0600
+		}
+	}
+
+	@push path /push/*
+	log_skip @push
+
+	reverse_proxy 127.0.0.1:8000
+}

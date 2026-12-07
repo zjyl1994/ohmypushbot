@@ -1,14 +1,17 @@
 TARGET=ohmypushbot
 
+# Build with the toolchain that contains the standard-library security fixes.
+GO_CMD ?= GOTOOLCHAIN=go1.27.4 go
+
 UPX := $(shell command -v upx 2>/dev/null)
 
 all: build
 
 build:
-	go build -ldflags "-s -w" -o "$(TARGET)" .
+	$(GO_CMD) build -ldflags "-s -w" -o "$(TARGET)" .
 
 release: build
-	go version -m "$(TARGET)" > "$(TARGET).buildinfo"
+	$(GO_CMD) version -m "$(TARGET)" > "$(TARGET).buildinfo"
 	cd "$(dir $(TARGET))" && sha256sum "$(notdir $(TARGET))" > "$(notdir $(TARGET)).sha256"
 
 compress: build

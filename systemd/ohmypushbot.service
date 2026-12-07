@@ -4,14 +4,52 @@ After=network.target
 
 [Service]
 Type=simple
+# systemd allocates a transient UID/GID for this service and releases it when
+# the service stops. No useradd is required. StateDirectory is kept under
+# /var/lib/private/ohmypushbot and is only accessible to the service.
+DynamicUser=yes
+WorkingDirectory=/var/lib/ohmypushbot
 StateDirectory=ohmypushbot
 StateDirectoryMode=0700
+UMask=0077
+Environment="APP_ENV=production"
 Environment="WEB_ADDR=127.0.0.1:8000"
+# Keep the token source root-owned and 0600. systemd reads it as root and
+# exposes it to the service through $CREDENTIALS_DIRECTORY:
+#   install -d -m 0700 -o root -g root /etc/ohmypushbot
+#   touch /etc/ohmypushbot/telegram-bot-token
+#   chown root:root /etc/ohmypushbot/telegram-bot-token
+#   chmod 0600 /etc/ohmypushbot/telegram-bot-token
 LoadCredential=telegram-bot-token:/etc/ohmypushbot/telegram-bot-token
 # Environment="PUSH_BASE_URL=https://push.example.com"
 # Environment="WEBHOOK_ENABLED=1"
 ExecStart=/usr/local/bin/ohmypushbot
 Restart=always
+
+# DynamicUser= already implies NoNewPrivileges, PrivateTmp, ProtectSystem=strict,
+# ProtectHome=read-only and RestrictSUIDSGID. They are kept explicit for clarity.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

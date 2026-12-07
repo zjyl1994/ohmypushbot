@@ -10,13 +10,21 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/joho/godotenv/autoload"
+	"github.com/joho/godotenv"
 
 	"github.com/zjyl1994/ohmypushbot/internal/app"
 	"github.com/zjyl1994/ohmypushbot/internal/config"
+	"github.com/zjyl1994/ohmypushbot/internal/secure"
 )
 
 func main() {
+	// Restrict database, cache, and log files created by this process.
+	secure.HardenProcess()
+	// Production must use systemd credentials or the environment; only local
+	// development loads a .env file.
+	if os.Getenv("APP_ENV") != "production" {
+		_ = godotenv.Load()
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)

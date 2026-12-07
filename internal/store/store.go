@@ -101,7 +101,8 @@ func (pushToken) TableName() string {
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dbPath, _, _ := strings.Cut(path, "?")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
 	db, err := gorm.Open(sqlite.Open(buildDSN(path)), &gorm.Config{
@@ -121,8 +122,25 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = pool.Close()
 		return nil, err
 	}
+	if err := secureDatabaseFiles(dbPath); err != nil {
+		_ = pool.Close()
+		return nil, err
+	}
 	cache, _ := lru.New[PushToken, tokenCacheEntry](tokenCacheSize)
 	return &Store{db: db, tokenCache: cache}, nil
+}
+
+// secureDatabaseFiles makes the database and its WAL/SHM sidecars private.
+// They contain push credentials and chat IDs even when the parent directory
+// was created by someone else with looser permissions.
+func secureDatabaseFiles(dbPath string) error {
+	var errs []error
+	for _, name := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(name, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func buildDSN(path string) string {

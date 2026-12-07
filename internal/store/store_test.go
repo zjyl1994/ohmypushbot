@@ -1,6 +1,7 @@
 package store
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -282,5 +283,47 @@ func TestRotateTokenRollsBackReceiptOnWriteFailure(t *testing.T) {
 	}
 	if current, err := reopened.GetOrCreateToken(ctx, 42); err != nil || current != fresh {
 		t.Fatalf("replayed update lost the committed token: %v", err)
+	}
+}
+
+func TestSecureDatabaseFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bot.db")
+	files := []string{path, path + "-wal", path + "-shm"}
+	for _, name := range files {
+		if err := os.WriteFile(name, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := secureDatabaseFiles(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", filepath.Base(name), got)
+		}
+	}
+}
+
+func TestOpenSecuresExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing.db")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("database mode = %04o, want 0600", got)
 	}
 }

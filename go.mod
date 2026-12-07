@@ -2,13 +2,15 @@ module github.com/zjyl1994/ohmypushbot
 
 go 1.27.0
 
+toolchain go1.27.4
+
 require (
 	github.com/gin-gonic/gin v1.12.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-telegram/bot v1.31.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/joho/godotenv v1.5.1
-	github.com/yuin/goldmark v1.7.16
+	github.com/yuin/goldmark v1.7.17
 	golang.org/x/text v0.44.0
 	gorm.io/gorm v1.31.2
 )
