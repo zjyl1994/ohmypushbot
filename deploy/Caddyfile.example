@@ -9,8 +9,11 @@ push.example.com {
 		}
 	}
 
-	@push path /push/*
+	@push path /push /push/*
 	log_skip @push
+
+	# Scrape /metrics directly on the loopback listener.
+	respond /metrics 404
 
 	reverse_proxy 127.0.0.1:8000
 }

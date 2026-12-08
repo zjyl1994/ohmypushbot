@@ -159,16 +159,16 @@ func tableCellText(cell ast.Node, source []byte) string {
 			}
 		case *ast.CodeSpan, *ast.AutoLink, *ast.RawHTML:
 			if entering {
-				out.Write(n.Text(source))
+				out.WriteString(nodeText(node, source))
 				return ast.WalkSkipChildren, nil
 			}
 		case *ast.Link:
 			if !entering {
-				writeTableDestination(&out, n.Destination, n.Text(source))
+				writeTableDestination(&out, n.Destination, []byte(nodeText(n, source)))
 			}
 		case *ast.Image:
 			if !entering {
-				writeTableDestination(&out, n.Destination, n.Text(source))
+				writeTableDestination(&out, n.Destination, []byte(nodeText(n, source)))
 			}
 		}
 		return ast.WalkContinue, nil

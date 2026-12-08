@@ -20,6 +20,7 @@ func TestSmartConvert(t *testing.T) {
 		{"relative links preserve destination as text", "**Go** [docs](/manual)", `*Go* docs \(/manual\)`},
 		{"mixed document keeps block separators", "# Title\n\n- **first**\n- second\n\n> Last", "*Title*\n\n• *first*\n• second\n\n> Last"},
 		{"literal html", "<div>content</div>", `<div\>content</div\>`},
+		{"html block keeps its own lines", "<div>\ncontent\n</div>\n\nafter", "<div\\>\ncontent\n</div\\>\n\nafter"},
 		{"ordered nested and task lists", "3. first\n   - [x] child\n4. **second**", "3\\. first\n  • ☑ child\n4\\. *second*"},
 		{"quote paragraphs", "> First\n>\n> **Second**", "> First\n>\n> *Second*"},
 		{"nested quotes", "> Outer\n> > Inner", "> Outer\n>\n> │ Inner"},
@@ -29,6 +30,7 @@ func TestSmartConvert(t *testing.T) {
 		{"heading with bold text avoids duplicate delimiters", "# **Start** here", "*Start* here"},
 		{"image keeps its label and link", "![diagram](https://example.org/image.png)", "[diagram](https://example.org/image.png)"},
 		{"autolink remains clickable", "<https://example.org>", "[https://example\\.org](https://example.org)"},
+		{"autolink inside a table", "| Name | Link |\n| --- | --- |\n| docs | <https://example.org> |", "```\nName | Link\n--------------------------\ndocs | https://example.org\n```"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := SmartConvert(test.input); got != test.want {

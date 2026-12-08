@@ -1,7 +1,7 @@
 package httpapi
 
 import (
-	"fmt"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -16,12 +16,17 @@ import (
 	"github.com/zjyl1994/ohmypushbot/internal/telegram"
 )
 
+// PushLimiterCapacity bounds each per-token rate limiter map on the push
+// routes. Invalid, ordinary, and silent pushes each use one limiter.
+const PushLimiterCapacity = 10000
+
 func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken], enqueue func(telegram.SendJob) bool) gin.HandlerFunc {
-	invalidLimit := limiter.NewLRULimiter[store.PushToken](10000)
+	invalidLimit := limiter.NewLRULimiter[store.PushToken](PushLimiterCapacity)
+	silentLimit := limiter.NewLRULimiter[store.PushToken](PushLimiterCapacity)
 	return func(c *gin.Context) {
-		tokenStr := strings.TrimSpace(c.Param("token"))
+		tokenStr := pushTokenFromRequest(c)
 		if tokenStr == "" {
-			c.String(http.StatusBadRequest, "invalid push path")
+			c.String(http.StatusBadRequest, "missing push token")
 			return
 		}
 
@@ -31,21 +36,39 @@ func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken]
 			return
 		}
 
-		chatID, ok, err := tokens.ResolveChatID(c.Request.Context(), token)
+		chatID, status, err := tokens.ResolveChatID(c.Request.Context(), token)
+		if errors.Is(err, store.ErrTokenLookupBusy) {
+			c.String(http.StatusServiceUnavailable, "token validation busy")
+			return
+		}
 		if err != nil {
 			c.String(http.StatusBadGateway, "token validation failed")
 			return
 		}
-		if !ok {
+		query := c.Request.URL.Query()
+		silent := query.Has("silent")
+		jobLimit := limit
+		if silent {
+			jobLimit = silentLimit
+		}
+		switch status {
+		case store.TokenMissing:
 			if !invalidLimit.Allow(token) {
 				c.String(http.StatusTooManyRequests, "rate limit exceeded")
 				return
 			}
 			c.String(http.StatusUnauthorized, "invalid token")
 			return
+		case store.TokenDisabled:
+			if !jobLimit.Allow(token) {
+				c.String(http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
+			c.String(http.StatusGone, "push link disabled; the recipient must send /start to the bot to restore it")
+			return
 		}
 
-		if !limit.Allow(token) {
+		if !jobLimit.Allow(token) {
 			c.String(http.StatusTooManyRequests, "rate limit exceeded")
 			return
 		}
@@ -72,8 +95,7 @@ func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken]
 			return
 		}
 
-		query := c.Request.URL.Query()
-		job := telegram.SendJob{ChatID: chatID, DisableNotification: query.Has("silent")}
+		job := telegram.SendJob{ChatID: chatID, DisableNotification: silent}
 		if jsonRequest {
 			if plain, formatted, ok := telegram.FormatJSON(body); ok {
 				job.Text = formatted
@@ -98,8 +120,30 @@ func PushHandler(tokens *store.Store, limit *limiter.LRULimiter[store.PushToken]
 			return
 		}
 
+		tokens.RecordTokenUse(token, time.Now())
 		c.Status(http.StatusAccepted)
 	}
+}
+
+// pushTokenFromRequest finds the push credential. The path segment wins over
+// the token query parameter, which wins over the Authorization header.
+func pushTokenFromRequest(c *gin.Context) string {
+	if token := strings.TrimSpace(c.Param("token")); token != "" {
+		return token
+	}
+	if token := strings.TrimSpace(c.Query("token")); token != "" {
+		return token
+	}
+	return bearerToken(c.GetHeader("Authorization"))
+}
+
+// bearerToken extracts the credential from an RFC 7235 Bearer challenge.
+func bearerToken(header string) string {
+	scheme, rest, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "bearer") {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }
 
 func isJSONContentType(header string) bool {
@@ -110,12 +154,14 @@ func isJSONContentType(header string) bool {
 
 func truncatePushText(text string) string {
 	const maxMessageRunes = 3000
+	const suffix = "... (truncated)"
+	if len(text) <= maxMessageRunes {
+		return text
+	}
 	runes := []rune(text)
 	if len(runes) <= maxMessageRunes {
 		return text
 	}
-	remaining := len(runes) - maxMessageRunes
-	suffix := fmt.Sprintf("... (%d characters remaining)", remaining)
 	return string(runes[:maxMessageRunes-len(suffix)]) + suffix
 }
 

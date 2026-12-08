@@ -17,6 +17,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -65,30 +66,63 @@ func ParsePushToken(value string) (PushToken, error) {
 const (
 	tokenCacheTTL  = 5 * time.Second
 	tokenCacheSize = 4096
+	// Bound how many push lookups can contend for the single SQLite connection.
+	maxPendingTokenLookups = 8
+	tokenLookupTimeout     = 5 * time.Second
 	// Keep receipts beyond Telegram's 24-hour update retention window.
 	rotationReceiptTTL = 48 * time.Hour
 )
 
+// canonicalChatExpr resolves a token row's chat ID through migration aliases.
+const canonicalChatExpr = "COALESCE((SELECT new_chat_id FROM chat_migrations WHERE old_chat_id = push_tokens.chat_id), push_tokens.chat_id)"
+
+// ErrTokenLookupBusy means all SQLite lookup slots are occupied.
+var ErrTokenLookupBusy = errors.New("token lookup busy")
+
+// TokenStatus classifies the outcome of resolving a push token.
+type TokenStatus uint8
+
+const (
+	// TokenMissing means no link uses the token.
+	TokenMissing TokenStatus = iota
+	// TokenActive means pushes with the token are accepted.
+	TokenActive
+	// TokenDisabled means the bot can no longer deliver to the link's chat.
+	TokenDisabled
+)
+
 type tokenCacheEntry struct {
 	chatID    int64
+	status    TokenStatus
 	expiresAt time.Time
+}
+
+type tokenLookup struct {
+	chatID   int64
+	disabled bool
 }
 
 type Store struct {
 	db *gorm.DB
 
 	// Prevent a lookup from caching a token after it has been revoked.
-	tokenMu       sync.RWMutex
-	tokenCache    *lru.Cache[PushToken, tokenCacheEntry]
-	cacheHits     atomic.Uint64
-	lookupReads   atomic.Uint64
-	unknownTokens atomic.Uint64
+	tokenMu        sync.RWMutex
+	tokenCache     *lru.Cache[PushToken, tokenCacheEntry]
+	lookupGroup    *singleflight.Group
+	lookupSlots    chan struct{}
+	cacheHits      atomic.Uint64
+	lookupReads    atomic.Uint64
+	lookupRejected atomic.Uint64
+	unknownTokens  atomic.Uint64
+	usage          tokenUsageBuffer
 }
 
 type pushToken struct {
-	ChatID    int64     `gorm:"column:chat_id;primaryKey"`
-	Token     PushToken `gorm:"column:token;type:blob;size:8;uniqueIndex:idx_push_tokens_token"`
-	CreatedAt int64     `gorm:"column:created_at"`
+	ChatID     int64     `gorm:"column:chat_id;primaryKey"`
+	Token      PushToken `gorm:"column:token;type:blob;size:8;uniqueIndex:idx_push_tokens_token"`
+	CreatedAt  int64     `gorm:"column:created_at"`
+	LastUsedAt *int64    `gorm:"column:last_used_at"`
+	DisabledAt *int64    `gorm:"column:disabled_at"`
 }
 
 type rotationReceipt struct {
@@ -127,7 +161,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	cache, _ := lru.New[PushToken, tokenCacheEntry](tokenCacheSize)
-	return &Store{db: db, tokenCache: cache}, nil
+	return &Store{
+		db:          db,
+		tokenCache:  cache,
+		lookupGroup: new(singleflight.Group),
+		lookupSlots: make(chan struct{}, maxPendingTokenLookups),
+	}, nil
 }
 
 // secureDatabaseFiles makes the database and its WAL/SHM sidecars private.
@@ -156,7 +195,7 @@ func (s *Store) Close() error {
 	s.tokenMu.Lock()
 	defer s.tokenMu.Unlock()
 	if s.tokenCache != nil {
-		s.tokenCache.Purge()
+		s.invalidateTokenCache()
 	}
 
 	pool, err := s.db.DB()
@@ -167,8 +206,8 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) GetOrCreateToken(ctx context.Context, chatID int64) (PushToken, error) {
-	s.tokenMu.RLock()
-	defer s.tokenMu.RUnlock()
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
 	db := s.db.WithContext(ctx)
 	chatID, err := canonicalChatID(db, chatID)
 	if err != nil {
@@ -176,6 +215,17 @@ func (s *Store) GetOrCreateToken(ctx context.Context, chatID int64) (PushToken, 
 	}
 	token, err := tokenForChat(db, chatID)
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err == nil {
+			// /start is also the recovery path for a link disabled after the
+			// bot lost access to the chat.
+			cleared, clearErr := s.clearDisabled(db, chatID)
+			if clearErr != nil {
+				return PushToken{}, clearErr
+			}
+			if cleared > 0 {
+				s.invalidateTokenCache()
+			}
+		}
 		return token, err
 	}
 
@@ -233,7 +283,7 @@ func (s *Store) RotateToken(ctx context.Context, chatID int64, updateID int64) (
 		return PushToken{}, false, err
 	}
 	if changed {
-		s.tokenCache.Purge()
+		s.invalidateTokenCache()
 	}
 	return token, changed, nil
 }
@@ -241,7 +291,8 @@ func (s *Store) RotateToken(ctx context.Context, chatID int64, updateID int64) (
 func issueToken(db *gorm.DB, chatID int64, rotate bool) (PushToken, error) {
 	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "chat_id"}}, DoNothing: !rotate}
 	if rotate {
-		conflict.DoUpdates = clause.AssignmentColumns([]string{"token", "created_at"})
+		// Rotation issues a fresh link, so it also resets the disabled state.
+		conflict.DoUpdates = clause.AssignmentColumns([]string{"token", "created_at", "last_used_at", "disabled_at"})
 		conflict.Where = clause.Where{Exprs: []clause.Expression{
 			clause.Neq{
 				Column: clause.Column{Table: clause.CurrentTable, Name: "token"},
@@ -272,44 +323,137 @@ func issueToken(db *gorm.DB, chatID int64, rotate bool) (PushToken, error) {
 	return PushToken{}, errors.New("token collision")
 }
 
-func (s *Store) ResolveChatID(ctx context.Context, token PushToken) (int64, bool, error) {
+func (s *Store) ResolveChatID(ctx context.Context, token PushToken) (int64, TokenStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, TokenMissing, err
+	}
+
+	s.tokenMu.RLock()
+	chatID, status, ok := s.cachedChatID(token, time.Now())
+	group := s.lookupGroup
+	s.tokenMu.RUnlock()
+	if ok {
+		return chatID, status, nil
+	}
+
+	result := group.DoChan(string(token[:]), func() (any, error) {
+		// Each waiter can cancel without interrupting the shared query.
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tokenLookupTimeout)
+		defer cancel()
+		return s.lookupChatID(queryCtx, token)
+	})
+	select {
+	case <-ctx.Done():
+		return 0, TokenMissing, ctx.Err()
+	case res := <-result:
+		if errors.Is(res.Err, gorm.ErrRecordNotFound) {
+			return 0, TokenMissing, nil
+		}
+		if res.Err != nil {
+			return 0, TokenMissing, res.Err
+		}
+		lookup := res.Val.(tokenLookup)
+		if lookup.disabled {
+			return lookup.chatID, TokenDisabled, nil
+		}
+		return lookup.chatID, TokenActive, nil
+	}
+}
+
+func (s *Store) cachedChatID(token PushToken, now time.Time) (int64, TokenStatus, bool) {
+	if entry, ok := s.tokenCache.Get(token); ok && now.Before(entry.expiresAt) {
+		s.cacheHits.Add(1)
+		return entry.chatID, entry.status, true
+	}
+	return 0, TokenMissing, false
+}
+
+func (s *Store) lookupChatID(ctx context.Context, token PushToken) (tokenLookup, error) {
 	s.tokenMu.RLock()
 	defer s.tokenMu.RUnlock()
 	if err := ctx.Err(); err != nil {
-		return 0, false, err
+		return tokenLookup{}, err
 	}
 
 	now := time.Now()
-	if entry, ok := s.tokenCache.Get(token); ok && now.Before(entry.expiresAt) {
-		s.cacheHits.Add(1)
-		return entry.chatID, true, nil
+	if chatID, status, ok := s.cachedChatID(token, now); ok {
+		return tokenLookup{chatID: chatID, disabled: status == TokenDisabled}, nil
+	}
+
+	select {
+	case s.lookupSlots <- struct{}{}:
+		defer func() { <-s.lookupSlots }()
+	default:
+		s.lookupRejected.Add(1)
+		return tokenLookup{}, ErrTokenLookupBusy
 	}
 
 	s.lookupReads.Add(1)
 	var record pushToken
 	err := s.db.WithContext(ctx).
-		Select("COALESCE(chat_migrations.new_chat_id, push_tokens.chat_id) AS chat_id").
-		Joins("LEFT JOIN chat_migrations ON chat_migrations.old_chat_id = push_tokens.chat_id").
+		Select(canonicalChatExpr+" AS chat_id, push_tokens.disabled_at AS disabled_at").
 		Take(&record, "push_tokens.token = ?", token).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		s.unknownTokens.Add(1)
-		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return tokenLookup{}, err
 	}
-	s.tokenCache.Add(token, tokenCacheEntry{chatID: record.ChatID, expiresAt: now.Add(tokenCacheTTL)})
-	return record.ChatID, true, nil
+	status := TokenActive
+	if record.DisabledAt != nil {
+		status = TokenDisabled
+	}
+	s.tokenCache.Add(token, tokenCacheEntry{chatID: record.ChatID, status: status, expiresAt: now.Add(tokenCacheTTL)})
+	return tokenLookup{chatID: record.ChatID, disabled: status == TokenDisabled}, nil
+}
+
+// DisableChatTokens flags every link that resolves to chatID as disabled.
+// Telegram answers forbidden once the bot is kicked from a chat or blocked
+// by a user, and further pushes should stop early with a clear error.
+func (s *Store) DisableChatTokens(ctx context.Context, chatID int64) (int64, error) {
+	if chatID == 0 {
+		return 0, errors.New("invalid chat ID for disabling push tokens")
+	}
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	result := s.db.WithContext(ctx).Model(&pushToken{}).
+		Where(canonicalChatExpr+" = ? AND disabled_at IS NULL", chatID).
+		Update("disabled_at", time.Now().Unix())
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if result.RowsAffected > 0 {
+		s.invalidateTokenCache()
+	}
+	return result.RowsAffected, nil
+}
+
+// clearDisabled reactivates links for chatID once the bot can message the
+// chat again. It requires tokenMu to be held for writing.
+func (s *Store) clearDisabled(db *gorm.DB, chatID int64) (int64, error) {
+	result := db.Model(&pushToken{}).
+		Where(canonicalChatExpr+" = ? AND disabled_at IS NOT NULL", chatID).
+		Update("disabled_at", nil)
+	return result.RowsAffected, result.Error
+}
+
+// invalidateTokenCache requires tokenMu to be held for writing.
+func (s *Store) invalidateTokenCache() {
+	s.tokenCache.Purge()
+	// Lookups starting after the write must not join a pre-write result.
+	s.lookupGroup = new(singleflight.Group)
 }
 
 type TokenLookupStats struct {
 	CacheHits     uint64
 	SQLiteReads   uint64
+	Rejected      uint64
 	UnknownTokens uint64
 }
 
 func (s *Store) TokenLookupStats() TokenLookupStats {
 	return TokenLookupStats{
-		CacheHits: s.cacheHits.Load(), SQLiteReads: s.lookupReads.Load(), UnknownTokens: s.unknownTokens.Load(),
+		CacheHits: s.cacheHits.Load(), SQLiteReads: s.lookupReads.Load(),
+		Rejected: s.lookupRejected.Load(), UnknownTokens: s.unknownTokens.Load(),
 	}
 }

@@ -59,7 +59,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, listen func(s
 		return safeTelegramError("get Telegram bot identity", err)
 	}
 	if me == nil || strings.TrimSpace(me.Username) == "" {
-		return errors.New("Telegram returned an empty bot username")
+		return errors.New("telegram returned an empty bot username")
 	}
 
 	username := strings.TrimSpace(me.Username)
@@ -78,15 +78,29 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, listen func(s
 		_ = processUpdate(ctx, update)
 	})
 	sender := telegram.NewSender(func(sendCtx context.Context, job telegram.SendJob) error {
-		return delivery.SendMigratingPush(sendCtx, tg.SendMessage, job, tokens.RecordChatMigration)
+		err := delivery.SendMigratingPush(sendCtx, tg.SendMessage, job, tokens.RecordChatMigration)
+		// A definitive refusal means the bot was kicked or blocked. Disable
+		// the links for that chat so later pushes stop early with 410.
+		if forbidden, ok := errors.AsType[*telegram.ForbiddenChatError](err); ok {
+			disableCtx, cancel := context.WithTimeout(context.WithoutCancel(sendCtx), 5*time.Second)
+			disabled, disableErr := tokens.DisableChatTokens(disableCtx, forbidden.ChatID)
+			cancel()
+			if disableErr != nil {
+				log.Warn("disable push link failed", "error_type", fmt.Sprintf("%T", disableErr))
+			} else if disabled > 0 {
+				log.Warn("push link disabled after Telegram refused delivery", "links", disabled)
+			}
+		}
+		return err
 	}, delivery.ReadyAt, log)
 	defer func() {
+		flushTokenUsage(tokens, log, false)
 		drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := sender.Close(drainCtx); err != nil {
 			log.Warn("push queue drain interrupted", "error", err)
 		}
-		logPushStats(log, tokens.TokenLookupStats(), sender.Stats())
+		logPushStats(log, tokens.TokenLookupStats(), tokens.TokenUsageStats(), sender.Stats())
 	}()
 
 	var registered atomic.Bool
@@ -136,6 +150,8 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, listen func(s
 	log.Info("listening", "addr", listener.Addr(), "webhook", cfg.WebhookEnabled)
 	statsTicker := time.NewTicker(time.Minute)
 	defer statsTicker.Stop()
+	usageTicker := time.NewTicker(30 * time.Second)
+	defer usageTicker.Stop()
 	for {
 		select {
 		case err := <-serverErr:
@@ -144,7 +160,9 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, listen func(s
 			}
 			return nil
 		case <-statsTicker.C:
-			logPushStats(log, tokens.TokenLookupStats(), sender.Stats())
+			logPushStats(log, tokens.TokenLookupStats(), tokens.TokenUsageStats(), sender.Stats())
+		case <-usageTicker.C:
+			flushTokenUsage(tokens, log, true)
 		case <-ctx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
@@ -156,25 +174,49 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, listen func(s
 	}
 }
 
-func logPushStats(log *slog.Logger, tokens store.TokenLookupStats, sender telegram.SenderStats) {
+func flushTokenUsage(tokens *store.Store, log *slog.Logger, retryTransient bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	started := time.Now()
+	written, err := tokens.FlushTokenUsage(ctx, retryTransient)
+	duration := time.Since(started)
+	if err != nil {
+		stats := tokens.TokenUsageStats()
+		log.Warn("token usage flush failed", "written", written, "duration", duration,
+			"failed_total", stats.Failed, "retried_total", stats.Retried)
+	} else if written > 0 {
+		log.Info("token usage flushed", "written", written, "duration", duration)
+	}
+}
+
+func logPushStats(log *slog.Logger, tokens store.TokenLookupStats, usage store.TokenUsageStats, sender telegram.SenderStats) {
 	log.Info("push service statistics", "token_cache_hits", tokens.CacheHits,
-		"token_db_reads", tokens.SQLiteReads, "unknown_tokens", tokens.UnknownTokens,
+		"token_db_reads", tokens.SQLiteReads, "token_lookup_rejected", tokens.Rejected, "unknown_tokens", tokens.UnknownTokens,
+		"token_usage_dropped", usage.Dropped, "token_usage_failed", usage.Failed, "token_usage_retried", usage.Retried,
 		"accepted", sender.Accepted, "delivered", sender.Delivered, "failed", sender.Failed,
-		"rejected", sender.Rejected, "dropped", sender.Dropped, "in_flight", sender.InFlight,
+		"rejected", sender.Rejected, "rejected_chat_limit", sender.RejectedChatLimit,
+		"rejected_queue_full", sender.RejectedQueueFull, "dropped", sender.Dropped, "expired", sender.Expired, "in_flight", sender.InFlight,
 		"queued", sender.Queued, "oldest_queue_age", sender.OldestQueueAge)
 }
 
 func newRouter(username, webhookSecret string, tokens *store.Store, sender *telegram.Sender, acceptPush func() bool, processUpdate func(context.Context, *models.Update) error, log *slog.Logger) http.Handler {
 	router := gin.New()
 	_ = router.SetTrustedProxies(nil)
-	router.Use(requestLog(log), recoverRequest(log))
+	metrics := newServiceMetrics(tokens, sender, acceptPush)
+	router.Use(requestLog(log, metrics.observeRequest), recoverRequest(log))
 	router.GET("/", httpapi.RootRedirectHandler(username))
 	router.GET("/health", httpapi.HealthHandler())
-	router.POST("/push/:token", func(c *gin.Context) {
+	router.GET("/metrics", gin.WrapH(metrics))
+	// The token travels in the path for links issued before the query and
+	// header forms existed; keep both routes on one handler.
+	pushHandler := httpapi.PushHandler(tokens, limiter.NewLRULimiter[store.PushToken](httpapi.PushLimiterCapacity), sender.Enqueue)
+	pushGate := func(c *gin.Context) {
 		if !acceptPush() {
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 		}
-	}, httpapi.PushHandler(tokens, limiter.NewLRULimiter[store.PushToken](10000), sender.Enqueue))
+	}
+	router.POST("/push", pushGate, pushHandler)
+	router.POST("/push/:token", pushGate, pushHandler)
 	if webhookSecret != "" {
 		router.POST(telegram.WebhookPath, gin.WrapH(telegram.WebhookHandler(webhookSecret, processUpdate)))
 	}

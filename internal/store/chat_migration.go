@@ -63,7 +63,7 @@ func (s *Store) RecordChatMigration(ctx context.Context, from, to int64) (int64,
 		return 0, err
 	}
 	if changed {
-		s.tokenCache.Purge()
+		s.invalidateTokenCache()
 	}
 	return target, nil
 }

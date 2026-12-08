@@ -135,6 +135,25 @@ func (d *Delivery) Send(ctx context.Context, send sendMessage, chatID int64, par
 	}
 }
 
+// ForbiddenChatError reports a definitive Telegram refusal to deliver to a
+// chat. It carries the chat ID that was rejected so callers can stop
+// accepting pushes for the links pointing at it.
+type ForbiddenChatError struct {
+	ChatID int64
+	err    error
+}
+
+func (e *ForbiddenChatError) Error() string { return e.err.Error() }
+func (e *ForbiddenChatError) Unwrap() error { return e.err }
+
+// forbiddenChatError keeps the rejected chat ID with a definitive refusal.
+func forbiddenChatError(chatID int64, err error) error {
+	if errors.Is(err, bot.ErrorForbidden) {
+		return &ForbiddenChatError{ChatID: chatID, err: err}
+	}
+	return err
+}
+
 func (d *Delivery) SendPush(ctx context.Context, send sendMessage, job SendJob) error {
 	params := bot.SendMessageParams{
 		Text: job.Text, ParseMode: job.ParseMode, DisableNotification: job.DisableNotification,
@@ -144,7 +163,7 @@ func (d *Delivery) SendPush(ctx context.Context, send sendMessage, job SendJob) 
 	}
 	err := d.Send(ctx, send, job.ChatID, params)
 	if job.PlainText == "" || params.ParseMode == "" || !formattingRejected(err) {
-		return err
+		return forbiddenChatError(job.ChatID, err)
 	}
 
 	// Native MarkdownV2 and CommonMark can use the same escape characters.
@@ -155,13 +174,13 @@ func (d *Delivery) SendPush(ctx context.Context, send sendMessage, job SendJob) 
 			params.Text = converted
 			err = d.Send(ctx, send, job.ChatID, params)
 			if !formattingRejected(err) {
-				return err
+				return forbiddenChatError(job.ChatID, err)
 			}
 		}
 	}
 	params.Text = limitPlainText(job.PlainText)
 	params.ParseMode = ""
-	return d.Send(ctx, send, job.ChatID, params)
+	return forbiddenChatError(job.ChatID, d.Send(ctx, send, job.ChatID, params))
 }
 
 // SendMigratingPush retries once on a definitive Telegram group migration.

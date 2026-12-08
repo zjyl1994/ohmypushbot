@@ -34,6 +34,8 @@ func CommandHandler(baseURL, username string, s *store.Store, delivery *Delivery
 			return handleStart(ctx, b, msg, baseURL, s, delivery, log)
 		case "/revoke":
 			return handleRevoke(ctx, b, msg, update.ID, baseURL, s, delivery, log)
+		case "/help":
+			handleHelp(ctx, b, msg, baseURL, delivery, log)
 		case "/ping":
 			handlePing(ctx, b, msg, delivery, log)
 		}
@@ -58,8 +60,8 @@ func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL s
 	if err != nil {
 		return fmt.Errorf("issue token: %w", err)
 	}
-	link := fmt.Sprintf("%s/push/%s", baseURL, token)
-	reply := "Push URL:\n" + link + "\n\nQuery params:\n- silent: send silently\n- mark: Markdown message\n\nUse /revoke to disable this link."
+	reply := pushLinkReply("Push URL:\n", baseURL, token) +
+		"\n\nUse /revoke to rotate this link. Send /start again to restore a disabled link."
 	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
 		Text: reply,
 	}); err != nil {
@@ -76,14 +78,36 @@ func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, updateID
 	if !changed {
 		return nil
 	}
-	link := fmt.Sprintf("%s/push/%s", baseURL, token)
-	reply := "Old link revoked. New URL:\n" + link + "\n\nQuery params:\n- silent: send silently\n- mark: Markdown message"
+	reply := pushLinkReply("Old link revoked. New URL:\n", baseURL, token)
 	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
 		Text: reply,
 	}); err != nil {
 		log.Warn("send revoke reply failed", "reason", SendErrorReason(err))
 	}
 	return nil
+}
+
+func handleHelp(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, delivery *Delivery, log *slog.Logger) {
+	reply := "Commands:\n" +
+		"- /start: show this chat's push URL (restores a disabled link)\n" +
+		"- /revoke: revoke the current URL and issue a new one\n" +
+		"- /ping: check message delivery\n\n" +
+		"POST " + baseURL + "/push?token=<token>, or POST " + baseURL + "/push " +
+		"with header \"Authorization: Bearer <token>\".\n" +
+		"Optional query params: silent, mark."
+	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+		Text: reply,
+	}); err != nil {
+		log.Warn("send help reply failed", "reason", SendErrorReason(err))
+	}
+}
+
+// pushLinkReply documents a link. The token is repeated in the header form so
+// callers that must not put credentials in the URL have a copy-paste variant.
+func pushLinkReply(prefix, baseURL string, token store.PushToken) string {
+	return prefix + fmt.Sprintf("%s/push?token=%s\n\n", baseURL, token) +
+		"Query params:\n- silent: send silently\n- mark: Markdown message\n\n" +
+		fmt.Sprintf("Header form: POST %s/push with \"Authorization: Bearer %s\".", baseURL, token)
 }
 
 func handlePing(ctx context.Context, b *bot.Bot, msg *models.Message, delivery *Delivery, log *slog.Logger) {

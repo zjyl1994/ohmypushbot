@@ -75,6 +75,36 @@ func convertMarkdown(input string) string {
 	return renderMarkdown(md.Parser().Parse(text.NewReader(source)), source)
 }
 
+// nodeText collects a node's literal text without goldmark's deprecated
+// Node.Text API. It mirrors the per-type Text implementations: containers
+// concatenate their children and honor soft line breaks.
+func nodeText(n ast.Node, source []byte) string {
+	var buf strings.Builder
+	switch n := n.(type) {
+	case *ast.Text:
+		buf.Write(n.Value(source))
+	case *ast.String:
+		buf.Write(n.Value)
+	case *ast.RawHTML:
+		buf.Write(n.Segments.Value(source))
+	case *ast.HTMLBlock:
+		buf.Write(n.Lines().Value(source))
+		if n.HasClosure() {
+			buf.Write(n.ClosureLine.Value(source))
+		}
+	case *ast.AutoLink:
+		buf.Write(n.Label(source))
+	default:
+		for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+			buf.WriteString(nodeText(child, source))
+			if soft, ok := child.(interface{ SoftLineBreak() bool }); ok && soft.SoftLineBreak() {
+				buf.WriteByte('\n')
+			}
+		}
+	}
+	return buf.String()
+}
+
 func renderMarkdown(root ast.Node, source []byte) string {
 	buf := bufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -149,7 +179,7 @@ func renderMarkdown(root ast.Node, source []byte) string {
 			}
 		case *ast.Image:
 			if entering {
-				label := string(n.Text(source))
+				label := nodeText(n, source)
 				if label == "" {
 					label = string(n.Destination)
 				}
@@ -170,11 +200,11 @@ func renderMarkdown(root ast.Node, source []byte) string {
 			}
 		case *ast.RawHTML:
 			if entering {
-				buf.WriteString(tgEscaper.Replace(string(n.Text(source))))
+				buf.WriteString(tgEscaper.Replace(nodeText(n, source)))
 			}
 		case *ast.HTMLBlock:
 			if entering {
-				buf.WriteString(tgEscaper.Replace(strings.TrimRight(string(n.Text(source)), "\r\n")))
+				buf.WriteString(tgEscaper.Replace(strings.TrimRight(nodeText(n, source), "\r\n")))
 			}
 		case *ast.List, *ast.Blockquote, *extast.Table:
 			if entering {

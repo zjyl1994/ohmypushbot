@@ -315,3 +315,102 @@ func TestDeliveryRetriesOnceForExplicitChatMigration(t *testing.T) {
 		}
 	})
 }
+
+func TestDeliveryReportsForbiddenChat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		send := func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+			return nil, fmt.Errorf("%w: bot was kicked", bot.ErrorForbidden)
+		}
+		job := SendJob{ChatID: -42, Text: "blocked"}
+		err := NewDelivery().SendPush(t.Context(), send, job)
+		forbidden, ok := errors.AsType[*ForbiddenChatError](err)
+		if !ok || forbidden.ChatID != -42 || SendErrorReason(err) != "forbidden" ||
+			!strings.Contains(err.Error(), "kicked") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestDeliveryReportsForbiddenChatAfterMigration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const oldChat, newChat int64 = -42, -1000000042
+		send := func(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
+			if params.ChatID.(int64) == oldChat {
+				return nil, &bot.MigrateError{MigrateToChatID: int(newChat)}
+			}
+			return nil, fmt.Errorf("%w: bot was kicked", bot.ErrorForbidden)
+		}
+		migrate := func(_ context.Context, from, to int64) (int64, error) { return to, nil }
+		job := SendJob{ChatID: oldChat, Text: "blocked"}
+		err := NewDelivery().SendMigratingPush(t.Context(), send, job, migrate)
+		forbidden, ok := errors.AsType[*ForbiddenChatError](err)
+		if !ok || forbidden.ChatID != newChat || SendErrorReason(err) != "forbidden" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestDeliveryReadyAtReportsPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		delivery := NewDelivery()
+		send := func(context.Context, *bot.SendMessageParams) (*models.Message, error) { return nil, nil }
+		start := time.Now()
+		if err := delivery.Send(t.Context(), send, 7, bot.SendMessageParams{Text: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := delivery.ReadyAt(7); !got.Equal(start.Add(chatInterval)) {
+			t.Fatalf("chat 7 ready at %s, want %s", got, start.Add(chatInterval))
+		}
+		if got := delivery.ReadyAt(8); !got.Equal(start.Add(broadcastInterval)) {
+			t.Fatalf("chat 8 ready at %s, want %s", got, start.Add(broadcastInterval))
+		}
+	})
+}
+
+func TestDeliveryCancelDuringWaitReturnsCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		delivery := NewDelivery()
+		deliver := func(context.Context, *bot.SendMessageParams) (*models.Message, error) { return nil, nil }
+		if err := delivery.Send(t.Context(), deliver, 1, bot.SendMessageParams{Text: "first"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			time.Sleep(chatInterval / 2)
+			cancel()
+		}()
+		unreachable := func(context.Context, *bot.SendMessageParams) (*models.Message, error) {
+			t.Fatal("send should not be reached")
+			return nil, nil
+		}
+		err := delivery.Send(ctx, unreachable, 1, bot.SendMessageParams{Text: "second"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled wait returned %v", err)
+		}
+	})
+}
+
+func TestSendErrorReasonClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"canceled", context.Canceled, "canceled"},
+		{"deadline", context.DeadlineExceeded, "timeout"},
+		{"forbidden", bot.ErrorForbidden, "forbidden"},
+		{"unauthorized", fmt.Errorf("%w: token revoked", bot.ErrorUnauthorized), "unauthorized"},
+		{"formatting", fmt.Errorf("%w: can't parse entities", bot.ErrorBadRequest), "formatting"},
+		{"bad request", fmt.Errorf("%w: chat not found", bot.ErrorBadRequest), "bad_request"},
+		{"rate limited", &bot.TooManyRequestsError{RetryAfter: 1}, "rate_limited"},
+		{"migrated", &bot.MigrateError{}, "chat_migrated"},
+		{"transport failure", errors.New("connection reset"), "telegram_api_failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SendErrorReason(tt.err); got != tt.want {
+				t.Fatalf("SendErrorReason(%v) = %q, want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}

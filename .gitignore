@@ -43,3 +43,4 @@ ohmypushbot.db-shm
 # Local release metadata
 ohmypushbot.buildinfo
 ohmypushbot.sha256
+.sdup.toml

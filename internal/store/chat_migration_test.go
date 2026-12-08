@@ -25,8 +25,8 @@ func TestChatMigrationKeepsBothLinksUntilRevoked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if chat, ok, err := s.ResolveChatID(ctx, oldToken); err != nil || !ok || chat != oldChat {
-		t.Fatalf("warm old link: chat=%d ok=%t err=%v", chat, ok, err)
+	if chat, status, err := s.ResolveChatID(ctx, oldToken); err != nil || status != TokenActive || chat != oldChat {
+		t.Fatalf("warm old link: chat=%d status=%d err=%v", chat, status, err)
 	}
 
 	for range 2 {
@@ -35,8 +35,8 @@ func TestChatMigrationKeepsBothLinksUntilRevoked(t *testing.T) {
 		}
 	}
 	for _, token := range []PushToken{oldToken, newToken} {
-		if chat, ok, err := s.ResolveChatID(ctx, token); err != nil || !ok || chat != newChat {
-			t.Fatalf("migrated link: chat=%d ok=%t err=%v", chat, ok, err)
+		if chat, status, err := s.ResolveChatID(ctx, token); err != nil || status != TokenActive || chat != newChat {
+			t.Fatalf("migrated link: chat=%d status=%d err=%v", chat, status, err)
 		}
 	}
 	if token, err := s.GetOrCreateToken(ctx, newChat); err != nil || token != newToken {
@@ -51,14 +51,22 @@ func TestChatMigrationKeepsBothLinksUntilRevoked(t *testing.T) {
 		t.Fatalf("revoke migrated links: changed=%t err=%v", changed, err)
 	}
 	for _, token := range []PushToken{oldToken, newToken} {
-		if _, ok, err := s.ResolveChatID(ctx, token); err != nil || ok {
-			t.Fatalf("revoked migrated link remains valid: ok=%t err=%v", ok, err)
+		if _, status, err := s.ResolveChatID(ctx, token); err != nil || status != TokenMissing {
+			t.Fatalf("revoked migrated link remains valid: status=%d err=%v", status, err)
 		}
 	}
-	if chat, ok, err := s.ResolveChatID(ctx, replacement); err != nil || !ok || chat != newChat {
-		t.Fatalf("replacement link: chat=%d ok=%t err=%v", chat, ok, err)
+	if chat, status, err := s.ResolveChatID(ctx, replacement); err != nil || status != TokenActive || chat != newChat {
+		t.Fatalf("replacement link: chat=%d status=%d err=%v", chat, status, err)
 	}
 }
+
+type legacyPushToken struct {
+	ChatID    int64     `gorm:"column:chat_id;primaryKey"`
+	Token     PushToken `gorm:"column:token;type:blob;size:8;uniqueIndex:idx_push_tokens_token"`
+	CreatedAt int64     `gorm:"column:created_at"`
+}
+
+func (legacyPushToken) TableName() string { return "push_tokens" }
 
 func TestPreviousSchemaCanReadAndWriteMigratedDatabase(t *testing.T) {
 	ctx := t.Context()
@@ -71,10 +79,10 @@ func TestPreviousSchemaCanReadAndWriteMigratedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := legacy.AutoMigrate(&pushToken{}); err != nil {
+	if err := legacy.AutoMigrate(&legacyPushToken{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := legacy.Create(&pushToken{ChatID: source, Token: original}).Error; err != nil {
+	if err := legacy.Create(&legacyPushToken{ChatID: source, Token: original}).Error; err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(ctx, path)
@@ -94,10 +102,10 @@ func TestPreviousSchemaCanReadAndWriteMigratedDatabase(t *testing.T) {
 
 	// The previous release migrates only the original push_tokens model and
 	// looks up the token directly in that table, without a migration join.
-	if err := legacy.AutoMigrate(&pushToken{}); err != nil {
+	if err := legacy.AutoMigrate(&legacyPushToken{}); err != nil {
 		t.Fatal(err)
 	}
-	var record pushToken
+	var record legacyPushToken
 	if err := legacy.Take(&record, "token = ?", original).Error; err != nil || record.ChatID != destination {
 		t.Fatalf("legacy read on upgraded database: chat=%d err=%v", record.ChatID, err)
 	}
@@ -113,10 +121,10 @@ func TestPreviousSchemaCanReadAndWriteMigratedDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upgraded.Close()
-	if chat, ok, err := upgraded.ResolveChatID(ctx, replacement); err != nil || !ok || chat != destination {
-		t.Fatalf("upgrade after legacy write: chat=%d ok=%t err=%v", chat, ok, err)
+	if chat, status, err := upgraded.ResolveChatID(ctx, replacement); err != nil || status != TokenActive || chat != destination {
+		t.Fatalf("upgrade after legacy write: chat=%d status=%d err=%v", chat, status, err)
 	}
-	if _, ok, err := upgraded.ResolveChatID(ctx, original); err != nil || ok {
-		t.Fatalf("legacy write did not revoke old token: ok=%t err=%v", ok, err)
+	if _, status, err := upgraded.ResolveChatID(ctx, original); err != nil || status != TokenMissing {
+		t.Fatalf("legacy write did not revoke old token: status=%d err=%v", status, err)
 	}
 }

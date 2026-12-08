@@ -16,7 +16,7 @@ func TestRequestLogsAvoidCredentialData(t *testing.T) {
 	var output bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&output, nil))
 	router := gin.New()
-	router.Use(requestLog(log), recoverRequest(log))
+	router.Use(requestLog(log, nil), recoverRequest(log))
 	router.POST("/push/:token", func(c *gin.Context) {
 		panic(c.Param("token"))
 	})
@@ -33,6 +33,9 @@ func TestRequestLogsAvoidCredentialData(t *testing.T) {
 	logs := output.String()
 	if !strings.Contains(logs, "/push/:token") || !strings.Contains(logs, "unmatched") {
 		t.Fatal("expected route names in logs")
+	}
+	if !strings.Contains(logs, "duration=") {
+		t.Fatal("expected request duration in logs")
 	}
 	for _, value := range []string{"test-token", "test-query", "test-header", "test-body"} {
 		if strings.Contains(logs, value) {

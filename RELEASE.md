@@ -13,9 +13,11 @@ sha256sum -c ohmypushbot.sha256
 go version -m ohmypushbot
 ```
 
-保留二进制、`ohmypushbot.sha256` 和 `ohmypushbot.buildinfo`。构建信息中的 `vcs.revision` 用于核对部署版本，`go version -m` 的第一行用于核对 Go 版本。默认构建保留可直接读取的 Go 构建信息。需要 UPX 的独立产物可用 `make compress`，校验值应在压缩后重新生成。
+保留二进制、`ohmypushbot.sha256` 和 `ohmypushbot.buildinfo`。构建信息中的 `vcs.revision` 用于核对部署版本，`go version -m` 的第一行用于核对 Go 版本。`make build` 同时把 `git describe` 的结果注入 `internal/version.Revision`，部署后可在 `/metrics` 的 `build.revision` 字段核对运行中进程。默认构建保留可直接读取的 Go 构建信息。需要 UPX 的独立产物可用 `make compress`，校验值应在压缩后重新生成。
 
 ## 生产切换
+
+生产服务器使用 Webhook，部署时确认 `WEBHOOK_ENABLED=1` 和公开的 HTTPS `PUSH_BASE_URL`。长轮询仅用于本地调试。
 
 保持现有 Caddy 转发、监听地址、公开域名和 SQLite 路径。旧回调曾在 URL 中携带 Bot Token。首次切换到固定 `/webhook` 时，为同一个机器人轮换 Bot Token，把新凭据配置为 systemd 的 `telegram-bot-token`，并从 unit 中移除旧的明文环境变量。参考 [systemd 示例](systemd/ohmypushbot.service)。
 
@@ -44,13 +46,14 @@ push.example.com {
 			mode 0600
 		}
 	}
-	@push path /push/*
+	@push path /push /push/*
 	log_skip @push
+	respond /metrics 404
 	reverse_proxy 127.0.0.1:8000
 }
 ```
 
-`/health` 保留 `server_time` 和 `timestamp` 两个字段。部署前确认旧日志里没有推送 token；如果发现泄露，让对应用户在机器人里执行 `/revoke` 轮换链接。
+`/health` 保留 `server_time` 和 `timestamp` 两个字段。指标采集器可在本机请求 `http://127.0.0.1:8000/metrics`。部署前确认旧日志里没有推送 token；如果发现泄露，让对应用户在机器人里执行 `/revoke` 轮换链接。
 
 用 SQLite 的备份 API 做一致性副本，包含已经提交到 WAL 的数据。下面的命令默认以生产数据库路径为源。执行前替换目标备份路径，确认目标目录权限，并使用新的文件名。
 
