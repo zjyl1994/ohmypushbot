@@ -37,7 +37,7 @@ chmod 0600 /etc/ohmypushbot/telegram-bot-token
 
 unit 已设置 `UMask=0077` 和 `StateDirectoryMode=0700`，服务启动时还会把 SQLite 数据库及其 WAL/SHM 文件权限收紧为 0600。不要用 `WEB_ADDR=0.0.0.0:8000` 绕过 Caddy 直接暴露服务。
 
-推送链接中的 token 是长期 bearer 凭据。启用 Caddy access log 后会记录完整 URI，应对 `/push/*` 跳过日志，或至少确保日志文件为 0600 且不发送到第三方日志平台。群聊中 `/start` 返回的链接对所有群成员可见，任何成员都能向该群推送；如果不可接受，只在私聊发放链接，或发现泄露后立即 `/revoke`。参考 [Caddy 示例](deploy/Caddyfile.example)：
+推送链接中的 token 是长期 bearer 凭据。启用 Caddy access log 后会记录完整 URI，应对 `/push/*` 跳过日志，或至少确保日志文件为 0600 且不发送到第三方日志平台。群聊中 `/start` 返回的链接对所有群成员可见，任何持有链接的人都能向该群推送；如果不可接受，只在私聊发放链接，或发现泄露后立即 `/revoke`（群聊中需管理员执行）。参考 [Caddy 示例](deploy/Caddyfile.example)：
 
 ```caddyfile
 push.example.com {
@@ -53,7 +53,7 @@ push.example.com {
 }
 ```
 
-`/health` 保留 `server_time` 和 `timestamp` 两个字段。指标采集器可在本机请求 `http://127.0.0.1:8000/metrics`。部署前确认旧日志里没有推送 token；如果发现泄露，让对应用户在机器人里执行 `/revoke` 轮换链接。
+`/health` 保留 `server_time` 和 `timestamp` 两个字段。指标采集器可在本机请求 `http://127.0.0.1:8000/metrics`。部署前确认旧日志里没有推送 token；如果发现泄露，让对应用户在机器人里执行 `/revoke` 轮换链接（群聊链接需该群管理员执行）。
 
 用 SQLite 的备份 API 做一致性副本，包含已经提交到 WAL 的数据。下面的命令默认以生产数据库路径为源。执行前替换目标备份路径，确认目标目录权限，并使用新的文件名。
 

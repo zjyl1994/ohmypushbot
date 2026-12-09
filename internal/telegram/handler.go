@@ -13,6 +13,7 @@ import (
 )
 
 func CommandHandler(baseURL, username string, s *store.Store, delivery *Delivery, log *slog.Logger) func(context.Context, *bot.Bot, *models.Update) error {
+	admins := newAdminGate()
 	return func(ctx context.Context, b *bot.Bot, update *models.Update) error {
 		if update == nil || update.Message == nil {
 			return nil
@@ -31,9 +32,9 @@ func CommandHandler(baseURL, username string, s *store.Store, delivery *Delivery
 
 		switch cmd {
 		case "/start":
-			return handleStart(ctx, b, msg, baseURL, s, delivery, log)
+			return handleStart(ctx, b, msg, admins, baseURL, s, delivery, log)
 		case "/revoke":
-			return handleRevoke(ctx, b, msg, update.ID, baseURL, s, delivery, log)
+			return handleRevoke(ctx, b, msg, admins, update.ID, baseURL, s, delivery, log)
 		case "/help":
 			handleHelp(ctx, b, msg, baseURL, delivery, log)
 		case "/ping":
@@ -55,7 +56,17 @@ func parseCommand(text, username string) string {
 	return cmd
 }
 
-func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) error {
+func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, admins *adminGate, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) error {
+	admin, err := admins.isAdmin(ctx, b, msg)
+	if err != nil {
+		// An unverifiable sender gets the read-only answer, which never
+		// changes link state.
+		log.Warn("check chat administrator failed", "reason", SendErrorReason(err))
+		admin = false
+	}
+	if !admin {
+		return replyMemberStart(ctx, b, msg, baseURL, s, delivery, log)
+	}
 	token, err := s.GetOrCreateToken(ctx, msg.Chat.ID)
 	if err != nil {
 		return fmt.Errorf("issue token: %w", err)
@@ -70,7 +81,44 @@ func handleStart(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL s
 	return nil
 }
 
-func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, updateID int64, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) error {
+// replyMemberStart answers /start without issuing or changing the link, as
+// required in group chats for senders who are not administrators.
+func replyMemberStart(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) error {
+	link, found, err := s.FindChatLink(ctx, msg.Chat.ID)
+	if err != nil {
+		return fmt.Errorf("lookup chat link: %w", err)
+	}
+	reply := "This chat has no push link yet. Only administrators can create one with /start."
+	if found {
+		note := "Only administrators can rotate or restore this link."
+		if link.Disabled {
+			note = "This link is disabled. An administrator can restore it with /start."
+		}
+		reply = pushLinkReply("Push URL:\n", baseURL, link.Token) + "\n\n" + note
+	}
+	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+		Text: reply,
+	}); err != nil {
+		log.Warn("send member start reply failed", "reason", SendErrorReason(err))
+	}
+	return nil
+}
+
+func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, admins *adminGate, updateID int64, baseURL string, s *store.Store, delivery *Delivery, log *slog.Logger) error {
+	admin, err := admins.isAdmin(ctx, b, msg)
+	if err != nil {
+		log.Warn("check chat administrator failed", "reason", SendErrorReason(err))
+		admin = false
+	}
+	if !admin {
+		const reply = "Only group administrators can revoke this chat's push link."
+		if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
+			Text: reply,
+		}); err != nil {
+			log.Warn("send revoke denial reply failed", "reason", SendErrorReason(err))
+		}
+		return nil
+	}
 	token, changed, err := s.RotateToken(ctx, msg.Chat.ID, updateID)
 	if err != nil {
 		return fmt.Errorf("rotate token: %w", err)
@@ -89,12 +137,13 @@ func handleRevoke(ctx context.Context, b *bot.Bot, msg *models.Message, updateID
 
 func handleHelp(ctx context.Context, b *bot.Bot, msg *models.Message, baseURL string, delivery *Delivery, log *slog.Logger) {
 	reply := "Commands:\n" +
-		"- /start: show this chat's push URL (restores a disabled link)\n" +
+		"- /start: show this chat's push URL (administrators create or restore it)\n" +
 		"- /revoke: revoke the current URL and issue a new one\n" +
 		"- /ping: check message delivery\n\n" +
 		"POST " + baseURL + "/push?token=<token>, or POST " + baseURL + "/push " +
 		"with header \"Authorization: Bearer <token>\".\n" +
-		"Optional query params: silent, mark."
+		"Optional query params: silent, mark.\n\n" +
+		"In group chats, only administrators can create, revoke, or restore the push link. Other members can view the current link with /start."
 	if err := delivery.Send(ctx, b.SendMessage, msg.Chat.ID, bot.SendMessageParams{
 		Text: reply,
 	}); err != nil {

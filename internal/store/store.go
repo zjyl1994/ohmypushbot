@@ -238,12 +238,45 @@ func (s *Store) GetOrCreateToken(ctx context.Context, chatID int64) (PushToken, 
 }
 
 func tokenForChat(db *gorm.DB, chatID int64) (PushToken, error) {
+	record, err := chatTokenRecord(db, chatID)
+	return record.Token, err
+}
+
+func chatTokenRecord(db *gorm.DB, chatID int64) (pushToken, error) {
 	var record pushToken
 	err := db.Take(&record, "chat_id = ?", chatID).Error
 	if chatID < 0 && errors.Is(err, gorm.ErrRecordNotFound) {
 		err = db.Where("chat_id IN (?)", migratedChatIDs(db, chatID)).Order("chat_id").Take(&record).Error
 	}
-	return record.Token, err
+	return record, err
+}
+
+// ChatLink describes a chat's current link.
+type ChatLink struct {
+	Token    PushToken
+	Disabled bool
+}
+
+// FindChatLink returns the chat's current link without issuing, rotating, or
+// restoring it. found reports whether the chat has a link; a disabled link is
+// still reported as found. Group migrations are followed, so a chat and its
+// migrated predecessor resolve to the same row.
+func (s *Store) FindChatLink(ctx context.Context, chatID int64) (ChatLink, bool, error) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	db := s.db.WithContext(ctx)
+	chatID, err := canonicalChatID(db, chatID)
+	if err != nil {
+		return ChatLink{}, false, err
+	}
+	record, err := chatTokenRecord(db, chatID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ChatLink{}, false, nil
+	}
+	if err != nil {
+		return ChatLink{}, false, err
+	}
+	return ChatLink{Token: record.Token, Disabled: record.DisabledAt != nil}, true, nil
 }
 
 // RotateToken processes a Telegram update once, even if it is delivered again.

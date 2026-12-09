@@ -591,3 +591,50 @@ func TestStoreDisablesAndRestoresChatTokens(t *testing.T) {
 		t.Fatalf("alias link not disabled: status=%d err=%v", status, err)
 	}
 }
+
+func TestFindChatLinkIsReadOnly(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "find_link.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const chatID int64 = -42
+	if _, found, err := s.FindChatLink(ctx, chatID); err != nil || found {
+		t.Fatalf("missing link reported found: found=%t err=%v", found, err)
+	}
+
+	token, err := s.GetOrCreateToken(ctx, chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, found, err := s.FindChatLink(ctx, chatID)
+	if err != nil || !found || link.Token != token || link.Disabled {
+		t.Fatalf("active link: found=%t token=%v disabled=%t err=%v", found, link.Token, link.Disabled, err)
+	}
+
+	// A disabled link is reported as disabled but stays disabled afterwards.
+	if _, err := s.DisableChatTokens(ctx, chatID); err != nil {
+		t.Fatal(err)
+	}
+	link, found, err = s.FindChatLink(ctx, chatID)
+	if err != nil || !found || link.Token != token || !link.Disabled {
+		t.Fatalf("disabled link: found=%t token=%v disabled=%t err=%v", found, link.Token, link.Disabled, err)
+	}
+	if _, status, err := s.ResolveChatID(ctx, token); err != nil || status != TokenDisabled {
+		t.Fatalf("find changed the link state: status=%d err=%v", status, err)
+	}
+
+	// Both sides of a group migration keep resolving to the same link.
+	const upgraded int64 = -1000000042
+	if _, err := s.RecordChatMigration(ctx, chatID, upgraded); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{chatID, upgraded} {
+		link, found, err = s.FindChatLink(ctx, id)
+		if err != nil || !found || link.Token != token || !link.Disabled {
+			t.Fatalf("find via chat %d: found=%t token=%v disabled=%t err=%v", id, found, link.Token, link.Disabled, err)
+		}
+	}
+}

@@ -15,6 +15,7 @@
 | 队列容量、同一聊天的发送顺序、停机排空 | [sender.go](../internal/telegram/sender.go) 的 `Sender` | [sender_test.go](../internal/telegram/sender_test.go) |
 | Telegram 发送限速、重试、格式降级 | [delivery.go](../internal/telegram/delivery.go) 的 `Delivery` | [delivery_test.go](../internal/telegram/delivery_test.go) |
 | Telegram 命令与 Webhook 鉴权 | [handler.go](../internal/telegram/handler.go) 的 `CommandHandler`、[webhook.go](../internal/telegram/webhook.go) | [handler_test.go](../internal/telegram/handler_test.go)、[webhook_test.go](../internal/telegram/webhook_test.go) |
+| 群聊命令的管理员限制、成员只读查询 | [admin.go](../internal/telegram/admin.go) 的 `adminGate`、[store.go](../internal/store/store.go) 的 `FindChatLink` | [admin_test.go](../internal/telegram/admin_test.go)、[handler_test.go](../internal/telegram/handler_test.go)、[store_test.go](../internal/store/store_test.go) |
 | token 编码、签发、撤销、查找与缓存 | [store.go](../internal/store/store.go) 的 `PushToken` / `Store` | [store_test.go](../internal/store/store_test.go) |
 | 链接最近使用时间、批量写入与停机刷盘 | [token_usage.go](../internal/store/token_usage.go)、[app.go](../internal/app/app.go) 的 `flushTokenUsage` | [token_usage_test.go](../internal/store/token_usage_test.go)、[app_integration_test.go](../internal/app/app_integration_test.go) |
 | 群升级导致 chat ID 变化 | [chat_migration.go](../internal/store/chat_migration.go) 的 `RecordChatMigration`，调用方在 `handler.go` 和 `delivery.go` | [chat_migration_test.go](../internal/store/chat_migration_test.go)、`handler_test.go`、`delivery_test.go` |
@@ -44,10 +45,11 @@
 
 - `PushToken` 是随机的 8 字节值，数据库中为 BLOB，链接中为无填充的 URL-safe Base64。`Store.Open` 用现有的 `push_tokens` 表并自动迁移本项目的模型。测试覆盖从旧表结构打开数据库。
 - `/start` 用 `GetOrCreateToken` 返回当前链接，首次使用才签发，返回的链接为 `/push?token=` 形式并附 Bearer 请求头用法，同时清除该聊天的停用状态。`/revoke` 用 `RotateToken` 生成新链接，轮换与按 Telegram update ID 写入的去重记录在同一事务内提交，记录保留 48 小时，轮换同时把 `disabled_at` 置空。`/ping` 回复 `Pong!`。`/help` 列出全部命令和推送用法。命令可带 `@bot_username`，发给其他 bot 的命令会被忽略。
+- 私聊中发送者可自行执行 `/start` 和 `/revoke`；非私聊聊天两者仅限管理员。`adminGate` 先用 `sender_chat` 等于聊天本身识别匿名管理员，其余情况查该聊天的管理员列表：命中 `adminGate` 的按聊天缓存（LRU 4096，TTL 60 秒）时直接比对用户 ID，未命中则带 `apiTimeout` 调用 `getChatAdministrators`，仅 `creator` 和 `administrator` 计入，`singleflight` 合并同聊天的并发拉取，失败结果不缓存。管理员判定最多滞后一个 TTL（新晋管理员可能被拒、刚降级的管理员在窗口内仍可操作），重试即可。查询失败按普通成员处理并记录分类日志。普通成员的 `/start` 走 `Store.FindChatLink` 只读返回已有链接（含停用状态与对应提示，遵循群迁移映射），无链接时提示需要管理员创建；普通成员的 `/revoke` 只回复拒绝消息，不轮换链接。
 - 回滚到尚未支持 `last_used_at` 的版本时，该版本轮换链接会保留行里的旧时间。以后再次升级时，这些链接的最近使用时间可能仍显示轮换前的值，直到新链接收到推送。
 - `ResolveChatID` 只缓存命中结果，LRU 容量为 4096，固定 TTL 为 5 秒。查询与撤销、迁移共用 `tokenMu`。写操作提交后清空缓存并切换 `singleflight` 组，保证后来的查找不会复用写入前的结果。
 - 迁移可从 Telegram 服务消息触发，也可由推送收到明确的迁移响应触发。后者写入映射后向新 chat ID 重发一次。旧 ID 的别名集中指向最终 chat ID。若新群已有链接，两份链接都有效。若新群没有链接，尽可能把原 token 行移到新 ID。群聊执行 `/revoke` 时会同时撤销迁移别名的链接。相关测试覆盖旧版本读写迁移后数据库的兼容行为。
-- 推送收到明确的 forbidden 拒绝（bot 被移出聊天或被用户屏蔽）时，`Delivery.SendPush` 返回携带实际失败 chat ID 的 `ForbiddenChatError`，`app.run` 调用 `Store.DisableChatTokens` 把解析到该聊天的所有 token 行写入 `disabled_at` 并清空查找缓存，群迁移别名指向的行同样处理。停用后的推送直接返回 `410`。`/start` 清除停用状态，`/revoke` 签发的新链接也不停用。命令回复失败不触发停用。回滚到不支持 `disabled_at` 的版本时，该版本轮换不会重置停用状态，再次升级后这些链接保持停用，直到用户执行 `/start`。
+- 推送收到明确的 forbidden 拒绝（bot 被移出聊天或被用户屏蔽）时，`Delivery.SendPush` 返回携带实际失败 chat ID 的 `ForbiddenChatError`，`app.run` 调用 `Store.DisableChatTokens` 把解析到该聊天的所有 token 行写入 `disabled_at` 并清空查找缓存，群迁移别名指向的行同样处理。停用后的推送直接返回 `410`。`/start` 清除停用状态（群聊中仅管理员可执行，普通成员只能查看），`/revoke` 签发的新链接也不停用。命令回复失败不触发停用。回滚到不支持 `disabled_at` 的版本时，该版本轮换不会重置停用状态，再次升级后这些链接保持停用，直到用户执行 `/start`。
 
 ## 验证与部署入口
 

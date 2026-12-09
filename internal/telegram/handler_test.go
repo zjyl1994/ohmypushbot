@@ -57,6 +57,13 @@ func TestRevokeCommandStaysCommittedWhenReplyFails(t *testing.T) {
 		if err := r.ParseMultipartForm(1024); err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasSuffix(r.URL.Path, "/getChatAdministrators") {
+			if r.Form.Get("chat_id") != "-42" {
+				t.Fatalf("unexpected getChatAdministrators: chat_id=%s", r.Form.Get("chat_id"))
+			}
+			body := io.NopCloser(strings.NewReader(`{"ok":true,"result":[{"status":"administrator","user":{"id":7}}]}`))
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		}
 		if !strings.HasSuffix(r.URL.Path, "/sendMessage") || r.Form.Get("chat_id") != "-42" {
 			t.Fatalf("unexpected Telegram reply: path=%s chat_id=%s", r.URL.Path, r.Form.Get("chat_id"))
 		}
@@ -69,7 +76,11 @@ func TestRevokeCommandStaysCommittedWhenReplyFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := CommandHandler(baseURL, "push_bot", tokens, NewDelivery(), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	update := &models.Update{ID: 123, Message: &models.Message{Chat: models.Chat{ID: chatID}, Text: "/revoke@other_bot"}}
+	update := &models.Update{ID: 123, Message: &models.Message{
+		Chat: models.Chat{ID: chatID, Type: models.ChatTypeSupergroup},
+		From: &models.User{ID: 7},
+		Text: "/revoke@other_bot",
+	}}
 
 	if err := command(ctx, tg, update); err != nil {
 		t.Fatal(err)
@@ -131,7 +142,11 @@ func TestStartCommandRepliesWithLinkAndBearerHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := CommandHandler(baseURL, "push_bot", tokens, NewDelivery(), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	update := &models.Update{ID: 300, Message: &models.Message{Chat: models.Chat{ID: chatID}, Text: "/start"}}
+	update := &models.Update{ID: 300, Message: &models.Message{
+		Chat: models.Chat{ID: chatID, Type: models.ChatTypePrivate},
+		From: &models.User{ID: 7},
+		Text: "/start",
+	}}
 
 	if err := command(ctx, tg, update); err != nil {
 		t.Fatal(err)
@@ -287,7 +302,11 @@ func TestHelpCommandDocumentsLinksAndCommands(t *testing.T) {
 	}
 	command := CommandHandler(baseURL, "push_bot", tokens, NewDelivery(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	update := &models.Update{ID: 200, Message: &models.Message{Chat: models.Chat{ID: 42}, Text: "/help"}}
+	update := &models.Update{ID: 200, Message: &models.Message{
+		Chat: models.Chat{ID: 42, Type: models.ChatTypePrivate},
+		From: &models.User{ID: 7},
+		Text: "/help",
+	}}
 	if err := command(ctx, tg, update); err != nil {
 		t.Fatal(err)
 	}
@@ -295,11 +314,12 @@ func TestHelpCommandDocumentsLinksAndCommands(t *testing.T) {
 		t.Fatalf("got %d replies, want one", len(replies))
 	}
 	for _, want := range []string{
-		"- /start: show this chat's push URL (restores a disabled link)",
+		"- /start: show this chat's push URL (administrators create or restore it)",
 		"- /revoke: revoke the current URL and issue a new one",
 		"- /ping: check message delivery",
 		"POST " + baseURL + "/push?token=<token>",
 		"with header \"Authorization: Bearer <token>\"",
+		"In group chats, only administrators can create, revoke, or restore the push link. Other members can view the current link with /start.",
 	} {
 		if !strings.Contains(replies[0], want) {
 			t.Fatalf("help reply missing %q:\n%s", want, replies[0])
@@ -313,5 +333,232 @@ func TestHelpCommandDocumentsLinksAndCommands(t *testing.T) {
 	}
 	if len(replies) != 2 {
 		t.Fatalf("got %d replies, want two attempts", len(replies))
+	}
+}
+
+func TestGroupStartFollowsAdministratorGate(t *testing.T) {
+	ctx := t.Context()
+	tokens, err := store.Open(ctx, filepath.Join(t.TempDir(), "group_start.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tokens.Close()
+
+	const chatID int64 = -42
+	const baseURL = "https://push.example.com"
+	var replies []string
+	fetches := 0
+	client := &http.Client{Transport: telegramTransport(func(r *http.Request) (*http.Response, error) {
+		if err := r.ParseMultipartForm(1024); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getChatAdministrators"):
+			fetches++
+			if r.Form.Get("chat_id") != "-42" {
+				t.Fatalf("unexpected getChatAdministrators: chat_id=%s", r.Form.Get("chat_id"))
+			}
+			body := io.NopCloser(strings.NewReader(
+				`{"ok":true,"result":[{"status":"creator","user":{"id":9}},{"status":"administrator","user":{"id":8}}]}`))
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			replies = append(replies, r.Form.Get("text"))
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":1}}`))}, nil
+		}
+		t.Fatalf("unexpected Telegram call: %s", r.URL.Path)
+		return nil, nil
+	})}
+	tg, err := bot.New("123:synthetic", bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := CommandHandler(baseURL, "push_bot", tokens, NewDelivery(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	groupStart := func(userID int64) *models.Update {
+		return &models.Update{ID: 600, Message: &models.Message{
+			Chat: models.Chat{ID: chatID, Type: models.ChatTypeSupergroup},
+			From: &models.User{ID: userID},
+			Text: "/start",
+		}}
+	}
+
+	// A member cannot create the link.
+	if err := command(ctx, tg, groupStart(7)); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := tokens.FindChatLink(ctx, chatID); err != nil || found {
+		t.Fatalf("member start issued a link: found=%t err=%v", found, err)
+	}
+	if len(replies) != 1 || !strings.Contains(replies[0], "Only administrators can create one with /start.") {
+		t.Fatalf("unexpected member reply: %q", replies[0])
+	}
+	if fetches != 1 {
+		t.Fatalf("got %d administrator fetches, want one", fetches)
+	}
+
+	// An administrator creates it; the fetched list is reused.
+	if err := command(ctx, tg, groupStart(8)); err != nil {
+		t.Fatal(err)
+	}
+	link, found, err := tokens.FindChatLink(ctx, chatID)
+	if err != nil || !found || link.Disabled {
+		t.Fatalf("admin start did not create an active link: found=%t disabled=%t err=%v", found, link.Disabled, err)
+	}
+	if len(replies) != 2 || !strings.Contains(replies[1], baseURL+"/push?token="+link.Token.String()) {
+		t.Fatalf("admin reply missing the link: %q", replies[1])
+	}
+
+	// A member can read a disabled link but cannot restore it.
+	if _, err := tokens.DisableChatTokens(ctx, chatID); err != nil {
+		t.Fatal(err)
+	}
+	if err := command(ctx, tg, groupStart(7)); err != nil {
+		t.Fatal(err)
+	}
+	if len(replies) != 3 ||
+		!strings.Contains(replies[2], baseURL+"/push?token="+link.Token.String()) ||
+		!strings.Contains(replies[2], "This link is disabled.") {
+		t.Fatalf("member reply missing the disabled link: %q", replies[2])
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, link.Token); err != nil || status != store.TokenDisabled {
+		t.Fatalf("member start restored a disabled link: status=%d err=%v", status, err)
+	}
+
+	// An anonymous administrator manages the link without a member lookup.
+	update := &models.Update{ID: 600, Message: &models.Message{
+		Chat:       models.Chat{ID: chatID, Type: models.ChatTypeSupergroup},
+		SenderChat: &models.Chat{ID: chatID},
+		Text:       "/start",
+	}}
+	if err := command(ctx, tg, update); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, link.Token); err != nil || status != store.TokenActive {
+		t.Fatalf("anonymous admin start did not restore the link: status=%d err=%v", status, err)
+	}
+	if len(replies) != 4 {
+		t.Fatalf("got %d replies, want four", len(replies))
+	}
+	if fetches != 1 {
+		t.Fatalf("got %d administrator fetches, want one", fetches)
+	}
+}
+
+func TestGroupRevokeFollowsAdministratorGate(t *testing.T) {
+	ctx := t.Context()
+	tokens, err := store.Open(ctx, filepath.Join(t.TempDir(), "group_revoke.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tokens.Close()
+
+	const groupID int64 = -42
+	const baseURL = "https://push.example.com"
+	original, err := tokens.GetOrCreateToken(ctx, groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var replies []string
+	fetches := 0
+	lookupFails := false
+	client := &http.Client{Transport: telegramTransport(func(r *http.Request) (*http.Response, error) {
+		if err := r.ParseMultipartForm(1024); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getChatAdministrators"):
+			if lookupFails {
+				body := io.NopCloser(strings.NewReader(`{"ok":false,"error_code":500,"description":"Internal Server Error"}`))
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: body}, nil
+			}
+			fetches++
+			if r.Form.Get("chat_id") != "-42" {
+				t.Fatalf("unexpected getChatAdministrators: chat_id=%s", r.Form.Get("chat_id"))
+			}
+			body := io.NopCloser(strings.NewReader(`{"ok":true,"result":[{"status":"creator","user":{"id":9}}]}`))
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			replies = append(replies, r.Form.Get("text"))
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":1}}`))}, nil
+		}
+		t.Fatalf("unexpected Telegram call: %s", r.URL.Path)
+		return nil, nil
+	})}
+	tg, err := bot.New("123:synthetic", bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := CommandHandler(baseURL, "push_bot", tokens, NewDelivery(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	groupRevoke := func(updateID, userID int64) *models.Update {
+		return &models.Update{ID: updateID, Message: &models.Message{
+			Chat: models.Chat{ID: groupID, Type: models.ChatTypeSupergroup},
+			From: &models.User{ID: userID},
+			Text: "/revoke",
+		}}
+	}
+
+	// An unverifiable sender is denied.
+	lookupFails = true
+	if err := command(ctx, tg, groupRevoke(700, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, original); err != nil || status != store.TokenActive {
+		t.Fatalf("failed admin check revoked the link: status=%d err=%v", status, err)
+	}
+	if len(replies) != 1 || !strings.Contains(replies[0], "Only group administrators can revoke this chat's push link.") {
+		t.Fatalf("unexpected denial reply: %q", replies[0])
+	}
+
+	// The failed lookup is not cached, so a member still gets a fresh denial.
+	lookupFails = false
+	if err := command(ctx, tg, groupRevoke(701, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, original); err != nil || status != store.TokenActive {
+		t.Fatalf("member revoke changed the link: status=%d err=%v", status, err)
+	}
+	if len(replies) != 2 || fetches != 1 {
+		t.Fatalf("after a failed lookup: replies=%d fetches=%d", len(replies), fetches)
+	}
+
+	// The chat owner rotates the link from the cached administrator list.
+	if err := command(ctx, tg, groupRevoke(702, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, original); err != nil || status != store.TokenMissing {
+		t.Fatalf("admin revoke left the old link active: status=%d err=%v", status, err)
+	}
+	fresh, err := tokens.GetOrCreateToken(ctx, groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replies) != 3 || !strings.Contains(replies[2], baseURL+"/push?token="+fresh.String()) {
+		t.Fatalf("admin reply missing the new link: %q", replies[2])
+	}
+	if fetches != 1 {
+		t.Fatalf("admin revoke refetched administrators: fetches=%d", fetches)
+	}
+
+	// Private chats manage their own links without a member lookup.
+	privateToken, err := tokens.GetOrCreateToken(ctx, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := &models.Update{ID: 703, Message: &models.Message{
+		Chat: models.Chat{ID: 42, Type: models.ChatTypePrivate},
+		From: &models.User{ID: 7},
+		Text: "/revoke",
+	}}
+	if err := command(ctx, tg, private); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := tokens.ResolveChatID(ctx, privateToken); err != nil || status != store.TokenMissing {
+		t.Fatalf("private revoke did not rotate the link: status=%d err=%v", status, err)
+	}
+	if len(replies) != 4 || !strings.Contains(replies[3], "Old link revoked.") {
+		t.Fatalf("unexpected private revoke reply: %q", replies[3])
+	}
+	if fetches != 1 {
+		t.Fatalf("private revoke fetched administrators: fetches=%d", fetches)
 	}
 }
